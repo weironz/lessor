@@ -60,6 +60,34 @@ fn msg_type(m: &Message) -> MessageType {
     m.opts().msg_type().expect("应答必须带 option 53")
 }
 
+#[test]
+fn replies_echo_the_client_identifier_only_when_supplied() {
+    let cfg = cfg();
+    for id in [None, Some(vec![0xff, 4, 3, 2, 1])] {
+        let mut store = MemoryStore::new();
+        for (mut msg, expected) in [
+            (req(MessageType::Discover, 1), MessageType::Offer),
+            (request_selecting(1, ip(10), SERVER), MessageType::Ack),
+            (
+                request_selecting(1, Ipv4Addr::new(10, 1, 2, 3), SERVER),
+                MessageType::Nak,
+            ),
+        ] {
+            if let Some(raw) = &id {
+                msg.opts_mut()
+                    .insert(DhcpOption::ClientIdentifier(raw.clone()));
+            }
+            let result = handle(&cfg, &mut store, &msg, ctx(0));
+            let reply = &result.reply().unwrap().msg;
+            assert_eq!(msg_type(reply), expected);
+            assert_eq!(
+                reply.opts().get(OptionCode::ClientIdentifier),
+                msg.opts().get(OptionCode::ClientIdentifier)
+            );
+        }
+    }
+}
+
 fn opt_u32(m: &Message, code: OptionCode) -> Option<u32> {
     match m.opts().get(code) {
         Some(DhcpOption::AddressLeaseTime(v)) => Some(*v),

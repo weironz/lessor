@@ -11,7 +11,7 @@ use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode, OptionCode};
 use crate::addr::{ClientId, MacAddr};
 use crate::lease::{Lease, LeaseState, UnixTime};
 use crate::scope::{BootClient, Scope, ScopeId};
-use crate::store::{AllocSource, LeaseStore, allocate};
+use crate::store::{AddressRequest, AllocSource, LeaseStore, allocate};
 
 /// 应答该发到哪里。RFC 2131 §4.1 规定了这套优先级。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +54,8 @@ pub enum DropReason {
     ScopeDisabled,
     /// 地址池耗尽。按 RFC 应当沉默，让客户端去问别的服务器
     PoolExhausted,
+    /// 租约存储故障。必须让客户端重试，不能发送未经持久化的 ACK 或错误 NAK。
+    StorageUnavailable,
     /// 客户端在多个 OFFER 里选了别人
     ChoseAnotherServer,
     /// DECLINE 缺少 option 50，不知道该隔离哪个地址
@@ -225,6 +227,9 @@ fn base_reply(req: &Message, kind: MessageType, server_id: Ipv4Addr) -> Message 
         .set_chaddr(req.chaddr());
     m.opts_mut().insert(DhcpOption::MessageType(kind));
     m.opts_mut().insert(DhcpOption::ServerIdentifier(server_id));
+    if let Some(id) = req.opts().get(OptionCode::ClientIdentifier) {
+        m.opts_mut().insert(id.clone());
+    }
 
     // option 82（中继代理信息）必须原样回带 —— RFC 3046 §2.2 的 MUST。
     //
@@ -417,8 +422,13 @@ fn on_discover<S: LeaseStore + ?Sized>(
     // 客户端不跟进 REQUEST 的话，很快就会被回收。
     let hostname = hostname(req);
     let vendor_class = vendor_class(req);
-    let Some(alloc) = allocate(scope, store, client, requested_ip(req), ctx.now, |ip| {
-        Lease {
+    let alloc = allocate(
+        scope,
+        store,
+        client,
+        AddressRequest::Discover(requested_ip(req)),
+        ctx.now,
+        |ip| Lease {
             ip,
             client: client.clone(),
             scope_id: scope.id,
@@ -428,9 +438,12 @@ fn on_discover<S: LeaseStore + ?Sized>(
             vendor_class: vendor_class.clone(),
             created_at: ctx.now,
             last_seen: ctx.now,
-        }
-    }) else {
-        return Outcome::Drop(DropReason::PoolExhausted);
+        },
+    );
+    let alloc = match alloc {
+        Ok(Some(alloc)) => alloc,
+        Ok(None) => return Outcome::Drop(DropReason::PoolExhausted),
+        Err(_) => return Outcome::Drop(DropReason::StorageUnavailable),
     };
 
     let mut msg = base_reply(req, MessageType::Offer, ctx.server_ip);
@@ -504,29 +517,36 @@ fn on_request<S: LeaseStore + ?Sized>(
 
     let lease_secs = requested_lease_secs(req, scope);
     // 续租要保留最初的分配时间，界面上才看得出这台机器跟了多久
-    let created_at = store
-        .get_by_client(scope.id, client)
-        .map_or(ctx.now, |l| l.created_at);
+    let created_at = match store.try_get_by_client(scope.id, client) {
+        Ok(lease) => lease.map_or(ctx.now, |l| l.created_at),
+        Err(_) => return Outcome::Drop(DropReason::StorageUnavailable),
+    };
 
     let hostname = hostname(req);
     let vendor_class = vendor_class(req);
-    let Some(alloc) = allocate(scope, store, client, Some(claimed), ctx.now, |ip| Lease {
-        ip,
-        client: client.clone(),
-        scope_id: scope.id,
-        state: LeaseState::Bound,
-        expires_at: ctx.now + u64::from(lease_secs),
-        hostname: hostname.clone(),
-        vendor_class: vendor_class.clone(),
-        created_at,
-        last_seen: ctx.now,
-    }) else {
-        return nak(scope.id, req, ctx.server_ip, "无可用地址");
+    let alloc = allocate(
+        scope,
+        store,
+        client,
+        AddressRequest::Request(claimed),
+        ctx.now,
+        |ip| Lease {
+            ip,
+            client: client.clone(),
+            scope_id: scope.id,
+            state: LeaseState::Bound,
+            expires_at: ctx.now + u64::from(lease_secs),
+            hostname: hostname.clone(),
+            vendor_class: vendor_class.clone(),
+            created_at,
+            last_seen: ctx.now,
+        },
+    );
+    let alloc = match alloc {
+        Ok(Some(alloc)) => alloc,
+        Ok(None) => return nak(scope.id, req, ctx.server_ip, "该地址不可分配给此客户端"),
+        Err(_) => return Outcome::Drop(DropReason::StorageUnavailable),
     };
-    if alloc.ip != claimed {
-        // 我们能给的和它要的不是同一个 —— 地址被别人占了，或者管理员改了保留
-        return nak(scope.id, req, ctx.server_ip, "该地址已不属于此客户端");
-    }
 
     let mut msg = base_reply(req, MessageType::Ack, ctx.server_ip);
     msg.set_yiaddr(alloc.ip).set_ciaddr(req.ciaddr());

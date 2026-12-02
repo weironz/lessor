@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "identity": {
+    "hostname": "b300-02",
+    "username": "ubuntu",
+    "password": "!"
+  },
+  "ssh": {
+    "install-server": true,
+    "allow-pw": false,
+    "authorized-keys": []
+  }
+}

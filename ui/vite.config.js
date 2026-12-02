@@ -13,6 +13,7 @@ export default defineConfig({
       '/api/events': { target: backend.replace(/^http/, 'ws'), ws: true },
       '/api': backend,
       '/healthz': backend,
+      '/readyz': backend,
     },
   },
 })

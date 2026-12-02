@@ -9,17 +9,26 @@
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use lessor_core::lease::{Lease, LeaseState, UnixTime};
+use lessor_core::store::StoreError;
 use lessor_core::{ClientId, LeaseStore, ScopeId};
 use rusqlite::{Connection, OptionalExtension, params};
+
+#[cfg(test)]
+#[path = "lease_contracts.rs"]
+mod lease_contracts;
 
 /// `rusqlite::Connection` 内部用 `RefCell`，不是 `Sync`；而 axum 的
 /// handler 要求跨 await 的状态是 `Send`。用 `Mutex` 包起来 ——
 /// 同时也正好把并发写串行化，这是 `try_claim` 的原子性在单进程内的保证。
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    write_failed: AtomicBool,
+    last_probe: Mutex<Option<(Instant, bool)>>,
 }
 
 impl SqliteStore {
@@ -54,12 +63,17 @@ impl SqliteStore {
              );
              -- 按客户端反查要走索引，否则每次分配都全表扫
              CREATE INDEX IF NOT EXISTS leases_by_client
-                 ON leases (scope_id, client);",
+                 ON leases (scope_id, client);
+             CREATE TABLE IF NOT EXISTS lessor_write_probe (
+                 id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL
+             );",
         )
         .context("租约库结构不对 —— 可能是别的程序的文件")?;
 
         Ok(Self {
             conn: Mutex::new(conn),
+            write_failed: AtomicBool::new(false),
+            last_probe: Mutex::new(None),
         })
     }
 
@@ -67,6 +81,40 @@ impl SqliteStore {
     /// sqlite 自己的事务不会因此半途而废。
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Commit a one-row heartbeat on the actual lease connection. A read or a
+    /// rolled-back transaction would miss failures at commit (e.g. a full disk).
+    pub fn check_writable(&self) -> bool {
+        let mut last = self.last_probe.lock().unwrap_or_else(|e| e.into_inner());
+        let failed = self.write_failed.load(Ordering::Relaxed);
+        if let Some((when, writable)) = *last
+            && when.elapsed() < Duration::from_secs(5)
+            && !(writable && failed)
+        {
+            return writable;
+        }
+        let conn = self.lock();
+        // 探针遇到其他 SQLite 写入者应立即返回，避免阻塞 DHCP 决策。
+        let probe = || -> rusqlite::Result<()> {
+            let previous: u32 = conn.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+            conn.busy_timeout(Duration::ZERO)?;
+            let write = conn.execute_batch(
+                "UPDATE leases SET ip = ip WHERE 0;
+                 INSERT INTO lessor_write_probe (id, value) VALUES (1, 0)
+                 ON CONFLICT(id) DO UPDATE SET value = 1 - value",
+            );
+            conn.busy_timeout(Duration::from_millis(u64::from(previous)))?;
+            write
+        };
+        let result = probe();
+        if let Err(e) = &result {
+            tracing::warn!(error = %e, "租约数据库写入探测失败");
+        }
+        let writable = result.is_ok();
+        self.write_failed.store(!writable, Ordering::Relaxed);
+        *last = Some((Instant::now(), writable));
+        writable
     }
 
     fn row_to_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
@@ -130,6 +178,10 @@ fn parse_state(s: &str) -> LeaseState {
 
 impl LeaseStore for SqliteStore {
     fn get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
+        self.try_get_by_ip(scope, ip).ok().flatten()
+    }
+
+    fn try_get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Result<Option<Lease>, StoreError> {
         self.lock()
             .query_row(
                 "SELECT * FROM leases WHERE scope_id = ?1 AND ip = ?2",
@@ -137,20 +189,33 @@ impl LeaseStore for SqliteStore {
                 Self::row_to_lease,
             )
             .optional()
-            .ok()
-            .flatten()
+            .map_err(|error| {
+                tracing::error!(%error, "读取地址租约失败");
+                StoreError
+            })
     }
 
     fn get_by_client(&self, scope: ScopeId, client: &ClientId) -> Option<Lease> {
+        self.try_get_by_client(scope, client).ok().flatten()
+    }
+
+    fn try_get_by_client(
+        &self,
+        scope: ScopeId,
+        client: &ClientId,
+    ) -> Result<Option<Lease>, StoreError> {
         self.lock()
             .query_row(
-                "SELECT * FROM leases WHERE scope_id = ?1 AND client = ?2",
+                "SELECT * FROM leases WHERE scope_id = ?1 AND client = ?2
+                 ORDER BY state != 'declined' DESC, last_seen DESC, rowid DESC LIMIT 1",
                 params![scope.0 as i64, client_text(client)],
                 Self::row_to_lease,
             )
             .optional()
-            .ok()
-            .flatten()
+            .map_err(|error| {
+                tracing::error!(%error, "读取客户端租约失败");
+                StoreError
+            })
     }
 
     fn insert(&mut self, lease: Lease) {
@@ -185,9 +250,10 @@ impl LeaseStore for SqliteStore {
     /// 条件全部下推到 SQL 的 `WHERE`：没有现存行、或那行是同一个客户端、
     /// 或它已经过期且不在 DECLINE 隔离期内，才允许覆盖。判断与写入在
     /// 同一条语句里，两个实例并发执行时由数据库串行化，不会同时成功。
-    fn try_claim(&mut self, lease: Lease, now: UnixTime) -> bool {
+    fn try_claim(&mut self, lease: Lease, now: UnixTime) -> Result<bool, StoreError> {
         let client = client_text(&lease.client);
-        let n = self.lock().execute(
+        let conn = self.lock();
+        let result = conn.execute(
                 "INSERT INTO leases
                      (scope_id, ip, client, state, expires_at, hostname, vendor_class, created_at, last_seen)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -199,8 +265,9 @@ impl LeaseStore for SqliteStore {
                      vendor_class = excluded.vendor_class,
                      created_at = excluded.created_at,
                      last_seen = excluded.last_seen
-                 WHERE leases.client = excluded.client
-                    OR leases.expires_at <= ?10",
+                 WHERE leases.expires_at <= ?10
+                    OR (leases.client = excluded.client AND leases.state != 'declined'
+                        AND NOT (leases.state = 'bound' AND excluded.state = 'offered'))",
                 params![
                     lease.scope_id.0 as i64,
                     lease.ip.to_string(),
@@ -213,9 +280,33 @@ impl LeaseStore for SqliteStore {
                     lease.last_seen as i64,
                     now as i64,
                 ],
-            )
-            .unwrap_or(0);
-        n > 0
+            );
+        self.write_failed
+            .store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
+        let changed = result.map_err(|error| {
+            tracing::error!(%error, "写入租约失败");
+            StoreError
+        })?;
+        if changed != 0 || lease.state != LeaseState::Offered {
+            return Ok(changed != 0);
+        }
+        // 重发 DISCOVER 时保留原 ACK 的整条记录。一次 UPDATE 未改动也可能
+        // 是地址被别的客户端持有，只有这里确认原绑定后才可以重发 OFFER。
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM leases WHERE scope_id = ?1 AND ip = ?2
+                 AND client = ?3 AND state = 'bound' AND expires_at > ?4)",
+            params![
+                lease.scope_id.0 as i64,
+                lease.ip.to_string(),
+                client,
+                now as i64
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            tracing::error!(%error, "确认已有绑定失败");
+            StoreError
+        })
     }
 
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
@@ -308,5 +399,24 @@ impl SqliteStore {
                 |row| row.get::<_, i64>(0),
             )
             .unwrap_or(0) as u64
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+
+    #[test]
+    fn probe_reports_write_failure_and_recovers_without_changing_leases() {
+        let db = SqliteStore::open(Path::new(":memory:")).unwrap();
+        assert!(db.check_writable());
+        db.lock().pragma_update(None, "query_only", true).unwrap();
+        // A failed claim must bypass the previous successful probe.
+        db.write_failed.store(true, Ordering::Relaxed);
+        assert!(!db.check_writable());
+        db.lock().pragma_update(None, "query_only", false).unwrap();
+        *db.last_probe.lock().unwrap() = None;
+        assert!(db.check_writable());
+        assert_eq!(db.count(), 0);
     }
 }

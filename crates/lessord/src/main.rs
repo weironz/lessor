@@ -108,7 +108,7 @@ struct Cli {
     #[arg(long = "option", value_name = "编号=十六进制")]
     options: Vec<String>,
 
-    /// 绑定到指定网卡。仅 Linux 生效，多网卡时靠它区分作用域。
+    /// 指定 Linux 的 DHCP 监听网卡。省略时按 --listen 地址确定唯一网卡。
     #[arg(long, value_name = "网卡名")]
     iface: Option<String>,
 

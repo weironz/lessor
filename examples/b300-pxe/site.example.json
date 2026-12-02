@@ -1,0 +1,22 @@
+{
+  "server": "192.0.2.10",
+  "interface": "ens18",
+  "subnet": "198.51.100.0/24",
+  "gateway": "198.51.100.1",
+  "poolStart": "198.51.100.210",
+  "poolEnd": "198.51.100.213",
+  "dns": [],
+  "machines": [
+    {
+      "mac": "02:00:00:00:00:31",
+      "diskSerial": "REPLACE_WITH_B300_01_ID_SERIAL",
+      "config": "b300-01.example.json"
+    },
+    {
+      "mac": "02:00:00:00:00:32",
+      "diskSerial": "REPLACE_WITH_B300_02_ID_SERIAL",
+      "config": "b300-02.example.json"
+    }
+  ],
+  "viaRelay": true
+}

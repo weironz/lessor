@@ -108,6 +108,8 @@ python scripts/tftpd.py ./tftproot 192.168.88.1
 LESSOR_SERVER=192.168.233.1 python scripts/load_test.py 500
 ```
 
+默认要求所有客户端均收到 ACK，且地址各不相同。故意测试小池耗尽时，例如有 20 个可用地址，使用 `python scripts/load_test.py 48 --expect-acks 20`。脚本会报告各类超时，实际 ACK 数偏离预期时以非零状态退出。
+
 两个设计点，都是踩过才知道的：
 
 - **收包用一个共享 socket，不是每客户端一个。** DHCP 服务器把应答发给

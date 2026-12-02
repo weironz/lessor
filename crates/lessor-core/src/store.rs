@@ -15,6 +15,10 @@ use crate::addr::ClientId;
 use crate::lease::{Lease, LeaseState, UnixTime};
 use crate::scope::{Scope, ScopeId};
 
+#[derive(Debug, thiserror::Error)]
+#[error("lease storage unavailable")]
+pub struct StoreError;
+
 /// 租约存储。
 ///
 /// 查询返回**克隆**而不是引用：sqlite / PostgreSQL 这类后端每次查询都产生
@@ -23,6 +27,16 @@ use crate::scope::{Scope, ScopeId};
 pub trait LeaseStore {
     fn get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease>;
     fn get_by_client(&self, scope: ScopeId, client: &ClientId) -> Option<Lease>;
+    fn try_get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Result<Option<Lease>, StoreError> {
+        Ok(self.get_by_ip(scope, ip))
+    }
+    fn try_get_by_client(
+        &self,
+        scope: ScopeId,
+        client: &ClientId,
+    ) -> Result<Option<Lease>, StoreError> {
+        Ok(self.get_by_client(scope, client))
+    }
     /// 写入或覆盖。实现必须维护好双向索引的一致性。
     fn insert(&mut self, lease: Lease);
 
@@ -36,15 +50,23 @@ pub trait LeaseStore {
     /// （sqlite / PostgreSQL 上就是带唯一约束的条件插入）。
     ///
     /// 这个契约是 v1.0 多实例 HA 的前提，各后端共用同一份语义。
-    fn try_claim(&mut self, lease: Lease, now: UnixTime) -> bool {
+    fn try_claim(&mut self, lease: Lease, now: UnixTime) -> Result<bool, StoreError> {
         // 默认实现给独占访问的后端用（`&mut self` 期间没有别人能插进来）。
         // 共享存储必须重写成一条带条件的原子写。
-        if self.usable_by(lease.scope_id, lease.ip, &lease.client, now) {
-            self.insert(lease);
-            true
-        } else {
-            false
+        if let Some(old) = self.try_get_by_ip(lease.scope_id, lease.ip)?
+            && !old.is_expired(now)
+        {
+            if old.state == LeaseState::Declined
+                || (old.is_active(now) && old.client != lease.client)
+            {
+                return Ok(false);
+            }
+            if old.state == LeaseState::Bound && lease.state == LeaseState::Offered {
+                return Ok(true);
+            }
         }
+        self.insert(lease);
+        Ok(true)
     }
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease>;
     /// 全部租约，按 (作用域, IP) 排序，便于界面稳定展示。
@@ -120,23 +142,35 @@ impl LeaseStore for MemoryStore {
     fn insert(&mut self, lease: Lease) {
         let scope = lease.scope_id;
 
-        // 这个客户端原先绑在别的地址上 —— 摘掉旧地址，否则它会一直占着
-        if let Some(prev_ip) = self.index.get(&(scope, lease.client.clone())).copied()
-            && prev_ip != lease.ip
-        {
-            self.leases.remove(&(scope, prev_ip));
-        }
-
         // 这个地址原先属于别的客户端 —— 摘掉那个客户端的索引，
         // 否则它的索引会指向一条已经不属于它的租约
         if let Some(old) = self.leases.get(&(scope, lease.ip))
             && old.client != lease.client
         {
             let stale = old.client.clone();
-            self.index.remove(&(scope, stale));
+            if self.index.get(&(scope, stale.clone())) == Some(&lease.ip) {
+                self.index.remove(&(scope, stale));
+            }
         }
 
-        self.index.insert((scope, lease.client.clone()), lease.ip);
+        let key = (scope, lease.client.clone());
+        if let Some(prev_ip) = self.index.get(&key).copied()
+            && prev_ip != lease.ip
+            && let Some(old) = self.leases.get(&(scope, prev_ip))
+        {
+            // 另一个地址的 OFFER 可能永远得不到 REQUEST。期间客户端索引仍指向原绑定。
+            if old.state == LeaseState::Bound
+                && !old.is_expired(lease.last_seen)
+                && lease.state == LeaseState::Offered
+            {
+                self.leases.insert((scope, lease.ip), lease);
+                return;
+            }
+            if old.state != LeaseState::Declined {
+                self.leases.remove(&(scope, prev_ip));
+            }
+        }
+        self.index.insert(key, lease.ip);
         self.leases.insert((scope, lease.ip), lease);
     }
 
@@ -196,6 +230,19 @@ pub struct Allocation {
     pub source: AllocSource,
 }
 
+/// DISCOVER 可以得到另一个可用地址。REQUEST 只允许提交客户端声称的地址。
+#[derive(Clone, Copy)]
+pub enum AddressRequest {
+    Discover(Option<Ipv4Addr>),
+    Request(Ipv4Addr),
+}
+
+impl AddressRequest {
+    fn accepts(self, ip: Ipv4Addr) -> bool {
+        !matches!(self, Self::Request(want) if want != ip)
+    }
+}
+
 /// 按 RFC 2131 §4.3.1 的优先级为客户端挑一个地址，**并当场占下它**。
 ///
 /// 优先级：
@@ -215,70 +262,76 @@ pub fn allocate<S, F>(
     scope: &Scope,
     store: &mut S,
     client: &ClientId,
-    requested: Option<Ipv4Addr>,
+    request: AddressRequest,
     now: UnixTime,
     mut make_lease: F,
-) -> Option<Allocation>
+) -> Result<Option<Allocation>, StoreError>
 where
     S: LeaseStore + ?Sized,
     F: FnMut(Ipv4Addr) -> Lease,
 {
     let sid = scope.id;
 
-    // 静态保留优先，且不看占用情况 —— 管理员既然把地址钉给了这个客户端，
-    // 就该拿到。压在上面的别人的租约由上层（加保留时）负责清掉。
+    // 保留限制地址选择，但不能覆盖另一个客户端已经获得的租期。
     if let Some(res) = scope.reservation_for(client) {
         let ip = res.ip;
-        store.try_claim(make_lease(ip), now);
-        return Some(Allocation {
-            ip,
-            source: AllocSource::Reservation,
-        });
+        return Ok(
+            (request.accepts(ip) && store.try_claim(make_lease(ip), now)?).then_some(Allocation {
+                ip,
+                source: AllocSource::Reservation,
+            }),
+        );
     }
 
-    // 续用原有地址。仍然走 try_claim —— 它对同一个客户端总是成功，
-    // 但顺带把租约刷新成新的状态和到期时间。
-    if let Some(existing) = store.get_by_client(sid, client)
+    // 续用原有地址。重发 OFFER 要保留已 ACK 的租期，REQUEST 才提交新租期。
+    if let Some(existing) = store.try_get_by_client(sid, client)?
         && existing.state != LeaseState::Declined
         && scope.is_poolable(existing.ip)
         && !scope.is_reserved_for_other(existing.ip, client)
     {
         let ip = existing.ip;
-        if store.try_claim(make_lease(ip), now) {
-            return Some(Allocation {
+        if !request.accepts(ip) {
+            return Ok(None);
+        }
+        if store.try_claim(make_lease(ip), now)? {
+            return Ok(Some(Allocation {
                 ip,
                 source: AllocSource::Existing,
-            });
+            }));
         }
     }
 
+    let requested = match request {
+        AddressRequest::Discover(hint) => hint,
+        AddressRequest::Request(ip) => Some(ip),
+    };
     if let Some(want) = requested
         && scope.is_poolable(want)
         && !scope.is_reserved_for_other(want, client)
         && !store.is_occupied_elsewhere(want)
-        && store.try_claim(make_lease(want), now)
+        && store.try_claim(make_lease(want), now)?
     {
-        return Some(Allocation {
+        return Ok(Some(Allocation {
             ip: want,
             source: AllocSource::Requested,
-        });
+        }));
     }
 
-    // 池里逐个试。先收集候选再逐个占 —— poolable_addrs 借着 scope，
-    // 而 try_claim 要可变借 store，两者不能同时活着。
-    let candidates: Vec<Ipv4Addr> = scope
-        .poolable_addrs()
-        .filter(|ip| !scope.is_reserved_for_other(*ip, client) && !store.is_occupied_elsewhere(*ip))
-        .collect();
-    for ip in candidates {
-        if store.try_claim(make_lease(ip), now) {
-            return Some(Allocation {
+    if matches!(request, AddressRequest::Request(_)) {
+        return Ok(None);
+    }
+    for ip in scope.poolable_addrs() {
+        if !scope.is_reserved_for_other(ip, client)
+            && !store.is_occupied_elsewhere(ip)
+            && store.try_claim(make_lease(ip), now)?
+        {
+            return Ok(Some(Allocation {
                 ip,
                 source: AllocSource::Pool,
-            });
+            }));
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -327,9 +380,10 @@ mod tests {
         want: Option<Ipv4Addr>,
         now: UnixTime,
     ) -> Option<Allocation> {
-        allocate(s, t, c, want, now, |addr| {
+        allocate(s, t, c, AddressRequest::Discover(want), now, |addr| {
             bound_in(s.id, addr, c, now + 3600)
         })
+        .unwrap()
     }
 
     #[test]
@@ -547,7 +601,7 @@ mod tests {
         t.insert(bound(ip(10), &client(1), 9999));
 
         assert!(
-            !t.try_claim(bound(ip(10), &client(2), 9999), 0),
+            !t.try_claim(bound(ip(10), &client(2), 9999), 0).unwrap(),
             "别人持有的地址必须占不下"
         );
         assert_eq!(
@@ -563,7 +617,7 @@ mod tests {
         let mut t = MemoryStore::new();
         t.insert(bound(ip(10), &client(1), 100));
 
-        assert!(t.try_claim(bound(ip(10), &client(1), 5000), 50));
+        assert!(t.try_claim(bound(ip(10), &client(1), 5000), 50).unwrap());
         assert_eq!(t.get_by_ip(ScopeId(1), ip(10)).unwrap().expires_at, 5000);
     }
 
@@ -572,7 +626,7 @@ mod tests {
         let mut t = MemoryStore::new();
         t.insert(bound(ip(10), &client(1), 100));
         // 过期之后别人可以接手
-        assert!(t.try_claim(bound(ip(10), &client(2), 9999), 200));
+        assert!(t.try_claim(bound(ip(10), &client(2), 9999), 200).unwrap());
         assert_eq!(t.get_by_ip(ScopeId(1), ip(10)).unwrap().client, client(2));
     }
 

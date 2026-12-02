@@ -1,5 +1,6 @@
 //! 共享状态与事件流。
 
+use lessor_core::store::StoreError;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -103,6 +104,7 @@ pub fn drop_reason_text(r: DropReason) -> &'static str {
         DropReason::NoMatchingScope => "该网段没有配置作用域",
         DropReason::ScopeDisabled => "作用域已禁用",
         DropReason::PoolExhausted => "地址池已耗尽",
+        DropReason::StorageUnavailable => "租约存储不可用，等待客户端重试",
         DropReason::ChoseAnotherServer => "客户端选了别的服务器",
         DropReason::DeclineWithoutAddress => "DECLINE 缺少 option 50",
         DropReason::ReleaseWithoutAddress => "RELEASE 缺少 ciaddr",
@@ -140,6 +142,16 @@ pub struct StoreWithProbe {
 }
 
 impl LeaseStore for StoreWithProbe {
+    fn try_get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Result<Option<Lease>, StoreError> {
+        self.store.try_get_by_ip(scope, ip)
+    }
+    fn try_get_by_client(
+        &self,
+        scope: ScopeId,
+        client: &lessor_core::ClientId,
+    ) -> Result<Option<Lease>, StoreError> {
+        self.store.try_get_by_client(scope, client)
+    }
     fn get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
         self.store.get_by_ip(scope, ip)
     }
@@ -149,7 +161,7 @@ impl LeaseStore for StoreWithProbe {
     fn insert(&mut self, lease: Lease) {
         self.store.insert(lease);
     }
-    fn try_claim(&mut self, lease: Lease, now: UnixTime) -> bool {
+    fn try_claim(&mut self, lease: Lease, now: UnixTime) -> Result<bool, StoreError> {
         self.store.try_claim(lease, now)
     }
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
@@ -179,6 +191,22 @@ impl LeaseStore for StoreWithProbe {
 }
 
 impl LeaseStore for Store {
+    fn try_get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Result<Option<Lease>, StoreError> {
+        match self {
+            Self::Memory(s) => s.try_get_by_ip(scope, ip),
+            Self::Sqlite(s) => s.try_get_by_ip(scope, ip),
+        }
+    }
+    fn try_get_by_client(
+        &self,
+        scope: ScopeId,
+        client: &lessor_core::ClientId,
+    ) -> Result<Option<Lease>, StoreError> {
+        match self {
+            Self::Memory(s) => s.try_get_by_client(scope, client),
+            Self::Sqlite(s) => s.try_get_by_client(scope, client),
+        }
+    }
     fn get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
         match self {
             Self::Memory(s) => s.get_by_ip(scope, ip),
@@ -197,7 +225,7 @@ impl LeaseStore for Store {
             Self::Sqlite(s) => s.insert(lease),
         }
     }
-    fn try_claim(&mut self, lease: Lease, now: UnixTime) -> bool {
+    fn try_claim(&mut self, lease: Lease, now: UnixTime) -> Result<bool, StoreError> {
         match self {
             Self::Memory(s) => s.try_claim(lease, now),
             Self::Sqlite(s) => s.try_claim(lease, now),
@@ -256,6 +284,23 @@ struct Inner {
     store: StoreWithProbe,
     discoveries: HashMap<ScopeId, CachedDiscovery>,
     discovery_settings: DiscoverySettings,
+}
+
+impl Inner {
+    fn config(&self) -> Config {
+        Config {
+            listeners: self.listeners.clone(),
+            scopes: self.server.scopes.clone(),
+            discovery: self.discovery_settings.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigChangeError {
+    Invalid(Vec<String>),
+    NotFound(String),
+    Persist,
 }
 
 /// 多久没有再次看见的设备会从缓存中清掉。保留窗口让短暂丢包不会把刚
@@ -320,6 +365,10 @@ impl std::fmt::Display for DiscoveryTargetError {
 #[derive(Debug, Default)]
 pub struct Counters {
     pub packets: std::sync::atomic::AtomicU64,
+    pub sent: std::sync::atomic::AtomicU64,
+    pub send_errors: std::sync::atomic::AtomicU64,
+    pub lease_errors: std::sync::atomic::AtomicU64,
+    pub last_lease_error_at: std::sync::atomic::AtomicU64,
     pub offers: std::sync::atomic::AtomicU64,
     pub acks: std::sync::atomic::AtomicU64,
     pub naks: std::sync::atomic::AtomicU64,
@@ -333,7 +382,7 @@ pub struct Counters {
 }
 
 impl Counters {
-    fn bump(c: &std::sync::atomic::AtomicU64) {
+    pub(crate) fn bump(c: &std::sync::atomic::AtomicU64) {
         c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn get(c: &std::sync::atomic::AtomicU64) -> u64 {
@@ -358,6 +407,7 @@ pub struct AppState {
     /// 与配置文件相邻的发现状态文件。没有配置文件的临时运行不落盘。
     discovery_path: Option<Arc<std::path::Path>>,
     pub counters: Arc<Counters>,
+    pub bound_listeners: Arc<crate::health::BoundListeners>,
     /// 已知被静态占用的地址。后台探测填充，分配路径只读 ——
     /// 查缓存是纳秒级的，不会拖慢握手。
     pub occupied: crate::conflict::Occupied,
@@ -500,6 +550,7 @@ impl AppState {
             config_path: None,
             discovery_path: None,
             counters: Arc::new(Counters::default()),
+            bound_listeners: Arc::default(),
             occupied,
             capture: None,
             observe: false,
@@ -573,29 +624,19 @@ impl AppState {
     ///
     /// 先写临时文件再原子改名 —— 直接覆盖的话，写到一半掉电会留下
     /// 半个 JSON，下次启动直接起不来。
-    async fn persist(&self) {
-        let Some(path) = &self.config_path else {
-            return;
-        };
-        let g = self.inner.read().await;
-        let cfg = Config {
-            listeners: g.listeners.clone(),
-            scopes: g.server.scopes.clone(),
-            discovery: g.discovery_settings.clone(),
-        };
-        drop(g);
-
-        let Ok(text) = serde_json::to_string_pretty(&cfg) else {
-            tracing::error!("配置无法序列化，改动没有写回文件");
-            return;
-        };
-        let tmp = path.with_extension("json.tmp");
-        if let Err(e) = std::fs::write(&tmp, text.as_bytes())
-            .and_then(|()| std::fs::rename(&tmp, path.as_ref()))
+    fn commit_config(&self, current: &mut Inner, next: Config) -> Result<(), ConfigChangeError> {
+        // 调用方持有写锁。落盘和发布新状态之间没有 await，
+        // 并发请求看不到半完成的修改，也不会重写较新的配置。
+        if let Some(path) = &self.config_path
+            && let Err(error) = next.save(path)
         {
-            tracing::error!(path = %path.display(), error = %e,
-                "配置写回失败 —— 界面上的改动重启后会丢");
+            tracing::error!(path = %path.display(), %error, "配置保存失败");
+            return Err(ConfigChangeError::Persist);
         }
+        current.listeners = next.listeners;
+        current.server.scopes = next.scopes;
+        current.discovery_settings = next.discovery;
+        Ok(())
     }
 
     /// 原子写入设备发现状态。发现失败不影响 DHCP；下次扫描会再写一次。
@@ -668,7 +709,15 @@ impl AppState {
                 "NAK" => Counters::bump(&self.counters.naks),
                 _ => {}
             },
-            Outcome::Drop(_) => Counters::bump(&self.counters.drops),
+            Outcome::Drop(reason) => {
+                Counters::bump(&self.counters.drops);
+                if *reason == DropReason::StorageUnavailable {
+                    Counters::bump(&self.counters.lease_errors);
+                    self.counters
+                        .last_lease_error_at
+                        .store(at, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             Outcome::Handled(_) => {}
         }
 
@@ -853,16 +902,28 @@ impl AppState {
 
     /// 更新发现策略。周期模式下至少五分钟，避免把一次 BMC 定位误配成
     /// 不停扫网段；手动模式的间隔仅保留为下次切到周期模式时使用。
-    pub async fn set_discovery_settings(&self, settings: DiscoverySettings) -> Result<(), String> {
+    pub async fn set_discovery_settings(
+        &self,
+        mode: Option<DiscoveryMode>,
+        interval_secs: Option<u64>,
+    ) -> Result<DiscoverySettings, ConfigChangeError> {
+        let mut g = self.inner.write().await;
+        let mut next = g.config();
+        let settings = &mut next.discovery;
+        settings.mode = mode.unwrap_or(settings.mode);
+        settings.interval_secs = interval_secs.unwrap_or(settings.interval_secs);
         if settings.mode == DiscoveryMode::Periodic
             && !(5 * 60..=24 * 60 * 60).contains(&settings.interval_secs)
         {
-            return Err("周期扫描间隔必须在 5 分钟到 24 小时之间".into());
+            return Err(ConfigChangeError::Invalid(vec![
+                "周期扫描间隔必须在 5 分钟到 24 小时之间".into(),
+            ]));
         }
-        self.inner.write().await.discovery_settings = settings;
-        self.persist().await;
+        let settings = settings.clone();
+        self.commit_config(&mut g, next)?;
+        drop(g);
         self.emit(Event::SettingsChanged);
-        Ok(())
+        Ok(settings)
     }
 
     /// 后台轻量刷新用的直连作用域。它刻意排除 relay、禁用或已经丢失
@@ -941,17 +1002,32 @@ impl AppState {
 
         let counters = [
             (
+                "lessor_lease_storage_errors_total",
+                "租约存储故障导致未应答的报文数",
+                Counters::get(&c.lease_errors),
+            ),
+            (
                 "lessor_packets_total",
                 "收到并处理的 DHCP 报文数",
                 Counters::get(&c.packets),
             ),
             (
                 "lessor_offers_total",
-                "发出的 OFFER 数",
+                "生成的 OFFER 数",
                 Counters::get(&c.offers),
             ),
-            ("lessor_acks_total", "发出的 ACK 数", Counters::get(&c.acks)),
-            ("lessor_naks_total", "发出的 NAK 数", Counters::get(&c.naks)),
+            ("lessor_acks_total", "生成的 ACK 数", Counters::get(&c.acks)),
+            ("lessor_naks_total", "生成的 NAK 数", Counters::get(&c.naks)),
+            (
+                "lessor_replies_sent_total",
+                "交给 UDP socket 发送成功的应答数",
+                Counters::get(&c.sent),
+            ),
+            (
+                "lessor_reply_errors_total",
+                "编码或发送失败的应答数",
+                Counters::get(&c.send_errors),
+            ),
             (
                 "lessor_drops_total",
                 "未应答的报文数",
@@ -996,6 +1072,51 @@ impl AppState {
         out
     }
 
+    pub async fn readiness(&self) -> crate::health::Readiness {
+        use crate::health::{ListenerHealth, Readiness};
+        let g = self.inner.read().await;
+        let enabled: Vec<_> = g
+            .server
+            .scopes
+            .iter()
+            .filter(|scope| scope.enabled)
+            .collect();
+        // Remote scopes can receive traffic through any configured listener.
+        let listeners: Vec<_> = g
+            .listeners
+            .iter()
+            .map(|l| ListenerHealth {
+                server_ip: l.server_ip,
+                bound: self.bound_listeners.contains(l.server_ip),
+                required: enabled
+                    .iter()
+                    .any(|s| s.via_relay || s.contains(l.server_ip)),
+            })
+            .collect();
+        let (lease_store, writable) = match &g.store.store {
+            Store::Memory(_) => ("memory", true),
+            Store::Sqlite(db) => ("sqlite", db.check_writable()),
+        };
+        let ready = !self.observe
+            && writable
+            && !enabled.is_empty()
+            && !listeners.is_empty()
+            && listeners.iter().all(|l| !l.required || l.bound)
+            && enabled
+                .iter()
+                .all(|s| s.via_relay || listeners.iter().any(|l| s.contains(l.server_ip)));
+        let last_lease_error_at = Counters::get(&self.counters.last_lease_error_at);
+        Readiness {
+            ready,
+            observing: self.observe,
+            enabled_scopes: enabled.len(),
+            listeners,
+            lease_store,
+            writable,
+            last_lease_error_at: (last_lease_error_at != 0).then_some(last_lease_error_at),
+        }
+    }
+
     /// 作用域与监听器的快照 —— 后台探测要用。
     pub async fn scopes_and_listeners(&self) -> (Vec<lessor_core::Scope>, Vec<Listener>) {
         let g = self.inner.read().await;
@@ -1020,6 +1141,11 @@ impl AppState {
         // 常常没有这个字段；对 API 补全实际归属网卡，避免界面误报“未绑定”。
         for listener in &mut listeners {
             if listener.iface.is_none() {
+                #[cfg(target_os = "linux")]
+                {
+                    listener.iface = listener.linux_iface().ok();
+                }
+                #[cfg(not(target_os = "linux"))]
                 if let Ok(Some(iface)) = lessor_net::interface_with_address(listener.server_ip) {
                     listener.iface = Some(iface.name);
                 }
@@ -1036,7 +1162,7 @@ impl AppState {
         &self,
         mut scope: lessor_core::Scope,
         server_ip: Ipv4Addr,
-    ) -> Result<ScopeId, Vec<String>> {
+    ) -> Result<ScopeId, ConfigChangeError> {
         // 运行时新建的作用域也要能装机：没有显式配引导参数时沿用
         // --boot-dir 推出来的那份，和启动时载入的作用域保持一致。
         if scope.boot.is_none() {
@@ -1058,17 +1184,9 @@ impl AppState {
         // 用户填的网段里，建了作用域也收不到包。
         let mut listener_to_start = None;
         if !g.listeners.iter().any(|l| l.server_ip == server_ip) {
-            match lessor_net::interface_with_address(server_ip).ok().flatten() {
-                Some(iface) => {
-                    listener_to_start = Some(Listener {
-                        server_ip,
-                        // 只有 Linux 用得上网卡名（SO_BINDTODEVICE）
-                        iface: cfg!(target_os = "linux").then_some(iface.name),
-                    });
-                }
-                None => problems.push(format!(
-                    "本机没有监听地址 {server_ip} —— 建了作用域也收不到这个网段的请求"
-                )),
+            match Listener::for_local_address(server_ip) {
+                Ok(listener) => listener_to_start = Some(listener),
+                Err(error) => problems.push(error.to_string()),
             }
         }
 
@@ -1081,27 +1199,29 @@ impl AppState {
         }
         problems.extend(scope.validate().iter().map(ToString::to_string));
         problems.extend(scope.boot_problems());
-        if let Some(conflict) = g.server.scopes.iter().find(|s| {
-            g.listeners
-                .iter()
-                .any(|l| s.contains(l.server_ip) && scope.contains(l.server_ip))
-        }) {
-            problems.push(format!(
-                "与已有作用域「{}」抢同一个监听器地址",
-                conflict.name
-            ));
+        let mut listeners = g.listeners.clone();
+        listeners.extend(listener_to_start.iter().cloned());
+        if let Some(error) =
+            crate::config::scope_conflict(&scope, g.server.scopes.iter(), &listeners)
+        {
+            problems.push(error);
         }
         if !problems.is_empty() {
-            return Err(problems);
+            return Err(ConfigChangeError::Invalid(problems));
         }
 
         // id 由服务端分配，前端不该猜
-        let id = ScopeId(g.server.scopes.iter().map(|s| s.id.0).max().unwrap_or(0) + 1);
+        let last_id = g.server.scopes.iter().map(|s| s.id.0).max().unwrap_or(0);
+        let id = ScopeId(
+            last_id
+                .checked_add(1)
+                .ok_or_else(|| ConfigChangeError::Invalid(vec!["作用域 ID 已耗尽".to_owned()]))?,
+        );
         scope.id = id;
-        g.server.scopes.push(scope);
-        if let Some(l) = listener_to_start.clone() {
-            g.listeners.push(l);
-        }
+        let mut next = g.config();
+        next.scopes.push(scope);
+        next.listeners = listeners;
+        self.commit_config(&mut g, next)?;
         drop(g);
 
         // 真正把收包任务起起来。发不出去（main 已退出）时作用域仍然建了，
@@ -1110,7 +1230,6 @@ impl AppState {
             let _ = tx.send(l);
         }
 
-        self.persist().await;
         self.emit(Event::ScopesChanged);
         Ok(id)
     }
@@ -1119,14 +1238,20 @@ impl AppState {
     ///
     /// 网段和监听器不给改 —— 那等于换一个作用域，让人删了重建更清楚，
     /// 也免得改到一半和别的作用域抢监听器。
-    pub async fn patch_scope(&self, id: ScopeId, patch: ScopePatch) -> Result<(), Vec<String>> {
+    pub async fn patch_scope(
+        &self,
+        id: ScopeId,
+        patch: ScopePatch,
+    ) -> Result<(), ConfigChangeError> {
         let mut g = self.inner.write().await;
-        let Some(scope) = g.server.scopes.iter_mut().find(|s| s.id == id) else {
-            return Err(vec![format!("没有 {id} 这个作用域")]);
+        let Some(index) = g.server.scopes.iter().position(|s| s.id == id) else {
+            return Err(ConfigChangeError::Invalid(vec![format!(
+                "没有 {id} 这个作用域"
+            )]));
         };
 
         // 改在副本上验证，通过了才落回去 —— 免得校验失败时留下半改的状态
-        let mut next = scope.clone();
+        let mut next = g.server.scopes[index].clone();
         if let Some(name) = patch.name {
             next.name = name;
         }
@@ -1135,7 +1260,9 @@ impl AppState {
         }
         if let Some((start, end)) = patch.pool {
             let Some(range) = lessor_core::Range::new(start, end) else {
-                return Err(vec!["地址池起止顺序不对".into()]);
+                return Err(ConfigChangeError::Invalid(vec![
+                    "地址池起止顺序不对".into(),
+                ]));
             };
             next.pools = vec![range];
         }
@@ -1155,13 +1282,21 @@ impl AppState {
 
         let mut problems: Vec<String> = next.validate().iter().map(ToString::to_string).collect();
         problems.extend(next.boot_problems());
-        if !problems.is_empty() {
-            return Err(problems);
+        if let Some(error) = crate::config::scope_conflict(
+            &next,
+            g.server.scopes.iter().filter(|s| s.id != id),
+            &g.listeners,
+        ) {
+            problems.push(error);
         }
-        *scope = next;
+        if !problems.is_empty() {
+            return Err(ConfigChangeError::Invalid(problems));
+        }
+        let mut config = g.config();
+        config.scopes[index] = next;
+        self.commit_config(&mut g, config)?;
         drop(g);
 
-        self.persist().await;
         self.emit(Event::ScopesChanged);
         Ok(())
     }
@@ -1171,18 +1306,18 @@ impl AppState {
     /// 监听器留着不动：它只是"在这块网卡上收包"，没有作用域时收到的请求
     /// 会以 NoMatchingScope 落地，界面上看得见。贸然关掉反而会让同网段
     /// 新建的作用域收不到包。
-    pub async fn remove_scope(&self, id: ScopeId) -> Result<usize, String> {
+    pub async fn remove_scope(&self, id: ScopeId) -> Result<usize, ConfigChangeError> {
         let mut g = self.inner.write().await;
-        let before = g.server.scopes.len();
-        g.server.scopes.retain(|s| s.id != id);
-        if g.server.scopes.len() == before {
-            return Err(format!("没有 {id} 这个作用域"));
+        let mut next = g.config();
+        next.scopes.retain(|s| s.id != id);
+        if next.scopes.len() == g.server.scopes.len() {
+            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
         }
+        self.commit_config(&mut g, next)?;
         let dropped = g.store.clear_scope(id);
         g.discoveries.remove(&id);
         drop(g);
 
-        self.persist().await;
         self.persist_discoveries().await;
         self.emit(Event::ScopesChanged);
         if dropped > 0 {
@@ -1196,38 +1331,43 @@ impl AppState {
         &self,
         id: ScopeId,
         r: lessor_core::scope::Reservation,
-    ) -> Result<(), Vec<String>> {
+    ) -> Result<(), ConfigChangeError> {
         let mut g = self.inner.write().await;
-        let Some(scope) = g.server.scopes.iter_mut().find(|s| s.id == id) else {
-            return Err(vec![format!("没有 {id} 这个作用域")]);
+        let held = g
+            .store
+            .try_get_by_ip(id, r.ip)
+            .map_err(|_| ConfigChangeError::Invalid(vec!["租约库不可读，请稍后重试".to_owned()]))?;
+        let at = now();
+        if let Some(lease) = held
+            && !lease.is_expired(at)
+            && (lease.state == lessor_core::LeaseState::Declined
+                || (lease.is_active(at) && lease.client != r.client))
+        {
+            return Err(ConfigChangeError::Invalid(vec![format!(
+                "{} 已被占用或正在冲突隔离，请等待释放或到期后再设置保留",
+                r.ip
+            )]));
+        }
+        let mut next = g.config();
+        let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
+            return Err(ConfigChangeError::Invalid(vec![format!(
+                "没有 {id} 这个作用域"
+            )]));
         };
 
-        let mut next = scope.clone();
         // 同一个客户端只保留一条，重复配等于改
-        next.reservations.retain(|x| x.client != r.client);
-        next.reservations.push(r.clone());
+        scope.reservations.retain(|x| x.client != r.client);
+        scope.reservations.push(r);
 
-        let problems: Vec<String> = next.validate().iter().map(ToString::to_string).collect();
+        let problems: Vec<String> = scope.validate().iter().map(ToString::to_string).collect();
         if !problems.is_empty() {
-            return Err(problems);
+            return Err(ConfigChangeError::Invalid(problems));
         }
-        *scope = next;
+        self.commit_config(&mut g, next)?;
 
-        // 那个地址上如果压着别人的动态租约，先撤掉 —— 否则保留形同虚设，
-        // 客户端会一直被那条旧租约挡着拿不到规划地址
-        let evicted = g
-            .store
-            .get_by_ip(id, r.ip)
-            .is_some_and(|l| l.client != r.client)
-            .then(|| g.store.remove(id, r.ip))
-            .is_some();
         drop(g);
 
-        self.persist().await;
         self.emit(Event::ScopesChanged);
-        if evicted {
-            self.emit(Event::LeasesChanged);
-        }
         Ok(())
     }
 
@@ -1236,18 +1376,18 @@ impl AppState {
         &self,
         id: ScopeId,
         client: &lessor_core::ClientId,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, ConfigChangeError> {
         let mut g = self.inner.write().await;
-        let Some(scope) = g.server.scopes.iter_mut().find(|s| s.id == id) else {
-            return Err(format!("没有 {id} 这个作用域"));
+        let mut next = g.config();
+        let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
+            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
         };
         let before = scope.reservations.len();
         scope.reservations.retain(|x| &x.client != client);
         let removed = scope.reservations.len() != before;
-        drop(g);
-
         if removed {
-            self.persist().await;
+            self.commit_config(&mut g, next)?;
+            drop(g);
             self.emit(Event::ScopesChanged);
         }
         Ok(removed)
@@ -1288,6 +1428,47 @@ mod tests {
             )],
             discovery: DiscoverySettings::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn overlapping_relay_scopes_cannot_both_be_enabled_through_api() {
+        let server_ip = Ipv4Addr::LOCALHOST;
+        let mut cfg = config_with_scope(1);
+        cfg.listeners.push(Listener {
+            server_ip,
+            iface: None,
+        });
+        let subnet = Ipv4Addr::new(10, 20, 0, 0);
+        let mut relay = lessor_core::Scope::new(2, "rack", subnet, 24);
+        relay.via_relay = true;
+        relay.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 20, 0, 10), Ipv4Addr::new(10, 20, 0, 20))
+                .unwrap(),
+        );
+        let state = AppState::new(cfg);
+        let first = state.add_scope(relay.clone(), server_ip).await.unwrap();
+        relay.name = "site".into();
+        relay.prefix = 16;
+        assert!(state.add_scope(relay.clone(), server_ip).await.is_err());
+        relay.enabled = false;
+        let staged = state.add_scope(relay, server_ip).await.unwrap();
+        let toggle = |enabled| ScopePatch {
+            enabled: Some(enabled),
+            ..Default::default()
+        };
+        assert!(state.patch_scope(staged, toggle(true)).await.is_err());
+        assert!(
+            !state
+                .scopes_and_listeners()
+                .await
+                .0
+                .iter()
+                .find(|s| s.id == staged)
+                .unwrap()
+                .enabled
+        );
+        state.patch_scope(first, toggle(false)).await.unwrap();
+        state.patch_scope(staged, toggle(true)).await.unwrap();
     }
 
     #[tokio::test]
@@ -1332,13 +1513,12 @@ mod tests {
     async fn periodic_discovery_rejects_an_unsafe_interval() {
         let state = AppState::new(config_with_scope(1));
         let err = state
-            .set_discovery_settings(DiscoverySettings {
-                mode: DiscoveryMode::Periodic,
-                interval_secs: 60,
-            })
+            .set_discovery_settings(Some(DiscoveryMode::Periodic), Some(60))
             .await
             .expect_err("一分钟周期会形成不必要的扫描噪音");
-        assert!(err.contains("5 分钟"));
+        assert!(
+            matches!(err, ConfigChangeError::Invalid(problems) if problems[0].contains("5 分钟"))
+        );
         assert_eq!(state.discovery_settings().await.mode, DiscoveryMode::Manual);
     }
 }

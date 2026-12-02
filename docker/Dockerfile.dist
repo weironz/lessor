@@ -14,7 +14,7 @@ FROM debian:trixie-slim
 
 # iproute2 是 lessor-netcfg 在 Linux 上配地址要用的；ca-certificates 给 HTTPS
 RUN apt-get update \
- && apt-get install -y --no-install-recommends iproute2 ca-certificates \
+ && apt-get install -y --no-install-recommends iproute2 ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
 
 COPY lessord /usr/local/bin/lessord

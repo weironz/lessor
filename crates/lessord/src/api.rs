@@ -21,12 +21,13 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::debug;
 
 use crate::config::{DiscoveryMode, DiscoverySettings, Listener};
-use crate::state::{AppState, DiscoveryTargetError, ScopeStatus, now};
+use crate::state::{AppState, ConfigChangeError, DiscoveryTargetError, ScopeStatus, now};
 use crate::ui::Assets;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/api/state", get(get_state))
         .route("/api/leases", get(get_leases))
@@ -57,6 +58,16 @@ pub fn router(state: AppState) -> Router {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+async fn readyz(State(state): State<AppState>) -> Response {
+    let health = state.readiness().await;
+    let status = if health.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(health)).into_response()
 }
 
 /// Prometheus 抓取端点。和管理接口同一个监听地址 ——
@@ -210,13 +221,7 @@ async fn post_scope(State(state): State<AppState>, Json(req): Json<NewScope>) ->
 
     match state.add_scope(scope, req.server_ip).await {
         Ok(id) => (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response(),
-        Err(problems) => (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: problems.join("；"),
-            }),
-        )
-            .into_response(),
+        Err(error) => config_change_error(error),
     }
 }
 
@@ -273,14 +278,14 @@ async fn patch_scope(
     };
     match state.patch_scope(ScopeId(id), patch).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(problems) => bad_request(&problems.join("；")),
+        Err(error) => config_change_error(error),
     }
 }
 
 async fn delete_scope(State(state): State<AppState>, Path(id): Path<u32>) -> Response {
     match state.remove_scope(ScopeId(id)).await {
         Ok(dropped) => Json(serde_json::json!({ "droppedLeases": dropped })).into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, Json(ApiError { error: e })).into_response(),
+        Err(error) => config_change_error(error),
     }
 }
 
@@ -323,7 +328,7 @@ async fn post_reservation(
     };
     match state.add_reservation(ScopeId(id), r).await {
         Ok(()) => StatusCode::CREATED.into_response(),
-        Err(problems) => bad_request(&problems.join("；")),
+        Err(error) => config_change_error(error),
     }
 }
 
@@ -343,7 +348,7 @@ async fn delete_reservation(
             }),
         )
             .into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, Json(ApiError { error: e })).into_response(),
+        Err(error) => config_change_error(error),
     }
 }
 
@@ -355,6 +360,18 @@ fn bad_request(msg: &str) -> Response {
         }),
     )
         .into_response()
+}
+
+fn config_change_error(error: ConfigChangeError) -> Response {
+    let (status, error) = match error {
+        ConfigChangeError::Invalid(problems) => (StatusCode::BAD_REQUEST, problems.join("；")),
+        ConfigChangeError::NotFound(message) => (StatusCode::NOT_FOUND, message),
+        ConfigChangeError::Persist => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "配置保存失败，本次修改未生效。请检查配置目录权限、存储空间和服务日志后重试。".into(),
+        ),
+    };
+    (status, Json(ApiError { error })).into_response()
 }
 
 // ---------- 状态 ----------
@@ -491,16 +508,12 @@ async fn patch_settings(
     State(state): State<AppState>,
     Json(patch): Json<SettingsPatchRequest>,
 ) -> Response {
-    let mut settings = state.discovery_settings().await;
-    if let Some(mode) = patch.discovery_mode {
-        settings.mode = mode;
-    }
-    if let Some(interval_secs) = patch.discovery_interval_secs {
-        settings.interval_secs = interval_secs;
-    }
-    match state.set_discovery_settings(settings.clone()).await {
-        Ok(()) => Json(serde_json::json!({ "discovery": settings })).into_response(),
-        Err(error) => bad_request(&error),
+    match state
+        .set_discovery_settings(patch.discovery_mode, patch.discovery_interval_secs)
+        .await
+    {
+        Ok(settings) => Json(serde_json::json!({ "discovery": settings })).into_response(),
+        Err(error) => config_change_error(error),
     }
 }
 
@@ -911,6 +924,7 @@ async fn serve_ui(uri: Uri) -> Response {
             "\n\n界面尚未构建。在 ui/ 目录执行 `bun install && bun run build`，\n",
             "然后重新编译 lessord。\n\n可用接口：\n",
             "  GET    /healthz\n",
+            "  GET    /readyz\n",
             "  GET    /api/state\n",
             "  GET    /api/leases\n",
             "  DELETE /api/leases/{scope_id}/{ip}\n",
@@ -933,6 +947,198 @@ mod tests {
             scopes: vec![scope],
             discovery: crate::config::DiscoverySettings::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn readiness_tracks_the_lifetime_of_a_relay_listener() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let mut scope = lessor_core::Scope::new(1, "remote", Ipv4Addr::new(192, 0, 2, 0), 24);
+        scope.via_relay = true;
+        let listener = Listener::for_local_address(ip).unwrap();
+        let state = AppState::new(crate::config::Config {
+            listeners: vec![listener.clone()],
+            scopes: vec![scope],
+            discovery: Default::default(),
+        });
+        assert_eq!(
+            readyz(State(state.clone())).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let task = tokio::spawn(crate::dhcp::serve(
+            state.clone(),
+            listener,
+            crate::dhcp::Ports {
+                server: 0,
+                client: 0,
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !state.readiness().await.ready {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(readyz(State(state.clone())).await.status(), StatusCode::OK);
+        assert!(!state.clone().with_observe(true).readiness().await.ready);
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            readyz(State(state)).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn configuration_io_error_returns_500_without_publishing_changes() {
+        use crate::config::Config;
+        use lessor_core::{Range, Scope};
+        let dir = std::env::temp_dir().join(format!(
+            "lessor-api-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("lessor.json");
+        // A directory where the file should be deterministically exercises a failed atomic rename.
+        std::fs::create_dir(&path).unwrap();
+        let ip = Ipv4Addr::new(192, 0, 2, 1);
+        let listener = Listener {
+            server_ip: ip,
+            iface: None,
+        };
+        let mut scope = Scope::new(1, "original", Ipv4Addr::new(192, 0, 2, 0), 24);
+        scope.pools =
+            vec![Range::new(Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(192, 0, 2, 20)).unwrap()];
+        let original = "02:00:00:00:00:01";
+        let second = "02:00:00:00:00:02";
+        scope.reservations.push(lessor_core::Reservation {
+            client: parse_client(original).unwrap(),
+            ip: Ipv4Addr::new(192, 0, 2, 10),
+            hostname: None,
+        });
+        let state = AppState::new(Config {
+            listeners: vec![listener],
+            scopes: vec![scope],
+            discovery: Default::default(),
+        })
+        .with_config_path(Some(path.clone()));
+        use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode};
+        let mut request = Message::default();
+        request
+            .set_opcode(Opcode::BootRequest)
+            .set_chaddr(&[2, 0, 0, 0, 0, 1]);
+        request
+            .opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Request));
+        request
+            .opts_mut()
+            .insert(DhcpOption::RequestedIpAddress(Ipv4Addr::new(192, 0, 2, 10)));
+        request.opts_mut().insert(DhcpOption::ServerIdentifier(ip));
+        state.handle_packet(&request, ip).await;
+        let leases = state.leases().await;
+        assert_eq!(leases.len(), 1);
+        let mut events = state.subscribe();
+        let patch = || {
+            Json(ScopePatchReq {
+                name: Some("renamed".into()),
+                enabled: None,
+                pool_start: None,
+                pool_end: None,
+                router: None,
+                dns: None,
+                lease_secs: None,
+                boot: None,
+            })
+        };
+        let responses = [
+            post_scope(
+                State(state.clone()),
+                Json(NewScope {
+                    server_ip: ip,
+                    name: None,
+                    subnet: Some(Ipv4Addr::new(198, 51, 100, 0)),
+                    prefix: 24,
+                    pool_start: Ipv4Addr::new(198, 51, 100, 10),
+                    pool_end: Ipv4Addr::new(198, 51, 100, 20),
+                    router: None,
+                    dns: vec![],
+                    lease_secs: None,
+                    via_relay: true,
+                    boot: None,
+                }),
+            )
+            .await,
+            patch_scope(State(state.clone()), Path(1), patch()).await,
+            delete_scope(State(state.clone()), Path(1)).await,
+            post_reservation(
+                State(state.clone()),
+                Path(1),
+                Json(NewReservation {
+                    client: second.into(),
+                    ip: Ipv4Addr::new(192, 0, 2, 11),
+                    hostname: None,
+                }),
+            )
+            .await,
+            delete_reservation(State(state.clone()), Path((1, original.into()))).await,
+            patch_settings(
+                State(state.clone()),
+                Json(SettingsPatchRequest {
+                    discovery_mode: Some(DiscoveryMode::Disabled),
+                    discovery_interval_secs: None,
+                }),
+            )
+            .await,
+        ];
+        for response in responses {
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(std::str::from_utf8(&body).unwrap().contains("配置保存失败"));
+        }
+        let (scopes, listeners) = state.scopes_and_listeners().await;
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].name, "original");
+        assert_eq!(scopes[0].reservations.len(), 1);
+        assert_eq!(
+            scopes[0].reservations[0].client,
+            parse_client(original).unwrap()
+        );
+        assert_eq!(state.discovery_settings().await.mode, DiscoveryMode::Manual);
+        assert_eq!(state.leases().await, leases);
+        assert!(events.try_recv().is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        std::fs::remove_dir(&path).unwrap();
+        let (scope_response, discovery_response) = tokio::join!(
+            patch_scope(State(state.clone()), Path(1), patch()),
+            patch_settings(
+                State(state.clone()),
+                Json(SettingsPatchRequest {
+                    discovery_mode: Some(DiscoveryMode::Disabled),
+                    discovery_interval_secs: None,
+                })
+            ),
+        );
+        assert_eq!(scope_response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(discovery_response.status(), StatusCode::OK);
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.scopes[0].name, "renamed");
+        assert_eq!(saved.discovery.mode, DiscoveryMode::Disabled);
+        assert_eq!(state.scopes_and_listeners().await.0[0].name, "renamed");
     }
 
     #[tokio::test]

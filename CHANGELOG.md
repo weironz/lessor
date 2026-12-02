@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+## [0.0.11] - 2026-12-02
+
 ### Added
 
 - **`--boot-dir`：内置只读 TFTP 与 HTTP 引导文件服务。** 之前必须另搭
@@ -20,8 +22,19 @@
   `PATCH /api/scopes` 都接受 `boot`（`serverName` / `filename` /
   `nextServer` / `httpUrl` / `ipxeUrl`），PATCH 显式传 `null` 清空。
   之前只能启动时给 CLI 或手写配置文件。`GET /api/state` 一并回显
+- **B300 批量 PXE 装机示例。** 按主机 PXE 网卡 MAC 匹配安装配置和目标盘序列号，
+  写盘前核对硬件并领取一次性任务，避免重复安装。见 [B300 装机手册](docs/b300-pxe.md)。
+- **DHCP 就绪检查。** `/readyz` 检查 UDP 监听器和租约存储，生产 Compose 用它判断
+  就绪状态。指标单独记录实际应答发送、发送错误与存储错误。
 
 ### Fixed
+
+- 重复 DISCOVER 保留已确认租约的到期时间。被拒绝的 REQUEST 不再占用另一个地址，
+  固定保留不会覆盖其他客户端的有效租约。SQLite 写入失败时等待客户端重试。
+- 使用 `--config` 时，作用域、静态保留和发现设置先保存再应用。保存失败返回
+  HTTP 500，继续使用原配置和租约。
+- Linux 监听器核对网卡与监听地址的归属，无法确定时暂停监听并重试。配置文件和管理
+  API 会拒绝同时启用重叠的 Relay 作用域。
 
 - **引导文件服务端口被占时会把整个服务带停。** 那个任务挂在 `JoinSet` 里，
   出错返回后被当成"服务不完整"，连 DHCP 一起退出 —— 和"发地址不该被装机
@@ -341,7 +354,8 @@ lessord --install-service --config /var/lib/lessord/lessor.json ...
   （`registry.cn-shenzhen.aliyuncs.com/willspace/lessord`）镜像；
   NSIS 桌面安装程序；Linux / Windows 命令行压缩包
 
-[Unreleased]: https://github.com/weironz/lessor/compare/v0.0.10...HEAD
+[Unreleased]: https://github.com/weironz/lessor/compare/v0.0.11...HEAD
+[0.0.11]: https://github.com/weironz/lessor/compare/v0.0.10...v0.0.11
 [0.0.10]: https://github.com/weironz/lessor/compare/v0.0.9...v0.0.10
 [0.0.9]: https://github.com/weironz/lessor/compare/v0.0.8...v0.0.9
 [0.0.8]: https://github.com/weironz/lessor/compare/v0.0.7...v0.0.8

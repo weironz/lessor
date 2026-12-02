@@ -15,16 +15,15 @@ docs/dhcp-conflict-detection.md）。而 200 个 socket 抢同一个端口在各
 
     LESSOR_SERVER=192.168.233.1 python scripts/load_test.py 200
 
-参数是并发客户端数。地址池不够大时后面的客户端本来就该拿不到 ——
-那不是 bug，脚本分开统计。
+默认要求每个客户端得到 ACK。测试故意耗尽的地址池时，用 --expect-acks 指定预期成功数。
 """
 
+import argparse
 import collections
 import os
 import queue
 import socket
 import struct
-import sys
 import threading
 import time
 
@@ -168,7 +167,14 @@ def one_client(idx, bus, results, done, barrier):
 
 
 def main():
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else 100
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("clients", nargs="?", default=100, type=int)
+    parser.add_argument("--expect-acks", type=int, help="expected completed handshakes (default: all)")
+    args = parser.parse_args()
+    n = args.clients
+    expected = n if args.expect_acks is None else args.expect_acks
+    if n < 1 or not 0 <= expected <= n:
+        parser.error("require clients > 0 and 0 <= expected ACKs <= clients")
     print(f"并发 {n} 个客户端 -> {SRV_IP}:{SRV_PORT}（收包 {SRV_IP}:{CLI_PORT}）")
 
     bus = Bus()
@@ -212,9 +218,12 @@ def main():
             print(f"   {ip} -> 客户端 {who}")
         return 1
 
+    if len(acked) != expected:
+        print(f"预期 {expected} 个 ACK，实际 {len(acked)} 个")
+        return 1
     print(f"\n{len(by_ip)} 个不同地址，没有任何一个被发给两个客户端。")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

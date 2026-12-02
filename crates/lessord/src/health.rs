@@ -10,11 +10,65 @@
 //! （出站规则、第三方安全软件、交换机端口隔离都会导致同样的现象）。
 //! 与其给一个可能错的结论，不如给一份对的排查顺序。
 
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
+use std::sync::Mutex;
 use std::time::Duration;
 
+use serde::Serialize;
 use tracing::{info, warn};
 
 use crate::state::{AppState, Counters};
+
+/// Each guard lives exactly as long as a successfully bound receive loop.
+#[derive(Default)]
+pub struct BoundListeners(Mutex<HashSet<Ipv4Addr>>);
+
+impl BoundListeners {
+    pub fn track(&self, ip: Ipv4Addr) -> BoundListener<'_> {
+        self.0.lock().expect("listener registry").insert(ip);
+        BoundListener { registry: self, ip }
+    }
+
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        self.0.lock().expect("listener registry").contains(&ip)
+    }
+}
+
+pub struct BoundListener<'a> {
+    registry: &'a BoundListeners,
+    ip: Ipv4Addr,
+}
+
+impl Drop for BoundListener<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .0
+            .lock()
+            .expect("listener registry")
+            .remove(&self.ip);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListenerHealth {
+    pub server_ip: Ipv4Addr,
+    pub bound: bool,
+    pub required: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Readiness {
+    pub ready: bool,
+    pub observing: bool,
+    pub enabled_scopes: usize,
+    pub listeners: Vec<ListenerHealth>,
+    pub lease_store: &'static str,
+    pub writable: bool,
+    pub last_lease_error_at: Option<u64>,
+}
 
 /// 起来多久还一个包都没有，就该说话了。
 ///

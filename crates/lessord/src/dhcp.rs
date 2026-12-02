@@ -42,8 +42,7 @@ impl Default for Ports {
 /// 直接关系到安全：做不到隔离时，服务进程会应答**本机所有网卡**上的
 /// DHCP 请求 —— 一台连着生产网的笔记本会就此变成一个流氓 DHCP 服务器。
 ///
-/// 注意 Linux 上的隔离依赖 `SO_BINDTODEVICE`，**必须配了网卡名才成立**；
-/// 没配就和 macOS 一样是通配绑定。这个函数不能只看平台。
+/// Linux 在绑定之前先解析监听地址所属的网卡。
 pub fn rx_is_isolated(listener: &Listener) -> bool {
     if cfg!(target_os = "windows") {
         true // 绑本机地址即天然只收该网卡
@@ -84,7 +83,10 @@ fn socket_for(port: u16, server_ip: Ipv4Addr, iface: Option<&str>) -> Result<Udp
     // macOS / BSD —— 与 Linux 一样收不到，却又没有 SO_BINDTODEVICE，
     //   只能绑通配且无法隔离。启动时会告警。
     #[cfg(target_os = "linux")]
-    if let Some(name) = iface {
+    {
+        let name = iface
+            .filter(|name| !name.is_empty())
+            .context("Linux DHCP 监听器必须绑定网卡")?;
         sock.bind_device(Some(name.as_bytes()))
             .with_context(|| format!("绑定网卡 {name} 失败"))?;
     }
@@ -145,14 +147,24 @@ fn is_transient(e: &std::io::Error) -> bool {
     matches!(e.kind(), WouldBlock | Interrupted | ConnectionReset)
 }
 
-/// 网卡还在不在。
-///
-/// 拔 USB 网卡和"socket 出了别的毛病"要区别对待：前者重建 socket 也没用，
-/// 得等网卡回来；后者退避重试就好。
-fn address_present(addr: std::net::Ipv4Addr) -> bool {
-    // 枚举失败时按"还在"处理：那是我们自己看不见，不是网卡没了，
-    // 报成"网卡被拔了"会把人带偏
-    lessor_net::interface_with_address(addr).map_or(true, |found| found.is_some())
+fn resolve_listener(listener: &Listener) -> Result<Listener> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Listener {
+            server_ip: listener.server_ip,
+            iface: Some(listener.linux_iface()?),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if matches!(
+            lessor_net::interface_with_address(listener.server_ip),
+            Ok(None)
+        ) {
+            anyhow::bail!("本机没有监听地址 {}", listener.server_ip);
+        }
+        Ok(listener.clone())
+    }
 }
 
 /// 隔多久看一眼地址还在不在。
@@ -181,30 +193,20 @@ pub async fn serve_forever(state: AppState, listener: Listener, ports: Ports) {
     let mut backoff = Duration::from_secs(1);
 
     loop {
-        if !address_present(addr) {
-            // 说清楚是"地址没了"，而不是含糊的"监听失败" ——
-            // 现场看到这句就知道该去插网卡，不用查别的
-            warn!(
-                server_ip = %addr,
-                "本机上找不到这个地址了（网卡被拔掉或被禁用？）—— 停止应答，等它回来"
-            );
-            while !address_present(addr) {
-                tokio::time::sleep(ADDR_POLL).await;
-            }
-            info!(server_ip = %addr, "地址回来了，重新开始监听");
-            backoff = Duration::from_secs(1);
-        }
-
-        let ran = tokio::select! {
-            r = serve(state.clone(), listener.clone(), ports) => Some(r),
-            // 地址一没就立刻收手。select 结束会把 socket 一起丢掉，
-            // 这正是我们要的 —— 网卡回来时要重新绑一次
-            _ = wait_until_address_gone(addr) => None,
+        let ran = match resolve_listener(&listener) {
+            Ok(bound) => tokio::select! {
+                r = serve(state.clone(), bound.clone(), ports) => Some(r),
+                _ = wait_until_binding_changes(&listener, &bound) => None,
+            },
+            Err(error) => Some(Err(error)),
         };
 
         match ran {
             // 地址没了，回到循环开头去等
-            None => continue,
+            None => {
+                backoff = Duration::from_secs(1);
+                continue;
+            }
             Some(Ok(())) => return,
             Some(Err(e)) => {
                 warn!(
@@ -219,11 +221,11 @@ pub async fn serve_forever(state: AppState, listener: Listener, ports: Ports) {
     }
 }
 
-/// 一直等到这个地址从本机上消失。
-async fn wait_until_address_gone(addr: std::net::Ipv4Addr) {
+/// 地址消失、移到另一网卡或变得不再唯一时，丢弃原 socket，重新解析。
+async fn wait_until_binding_changes(configured: &Listener, bound: &Listener) {
     loop {
         tokio::time::sleep(ADDR_POLL).await;
-        if !address_present(addr) {
+        if !resolve_listener(configured).is_ok_and(|current| current.iface == bound.iface) {
             return;
         }
     }
@@ -232,6 +234,7 @@ async fn wait_until_address_gone(addr: std::net::Ipv4Addr) {
 /// 跑一个监听器，直到出错。
 pub async fn serve(state: AppState, listener: Listener, ports: Ports) -> Result<()> {
     let sock = socket_for(ports.server, listener.server_ip, listener.iface.as_deref())?;
+    let _bound = state.bound_listeners.track(listener.server_ip);
 
     info!(
         server_ip = %listener.server_ip,
@@ -301,7 +304,7 @@ pub async fn serve(state: AppState, listener: Listener, ports: Ports) -> Result<
                 request = %crate::state::request_label(&req),
                 reply = %crate::state::reply_label(&r.msg),
                 ip = %r.msg.yiaddr(),
-                "已应答"
+                "已生成应答"
             ),
             Outcome::Handled(note) => info!(
                 client = %crate::state::client_label(&req),
@@ -337,6 +340,7 @@ pub async fn serve(state: AppState, listener: Listener, ports: Ports) -> Result<
 
         let mut out = Vec::with_capacity(BUF);
         if let Err(e) = reply.msg.encode(&mut Encoder::new(&mut out)) {
+            crate::state::Counters::bump(&state.counters.send_errors);
             warn!(error = %e, "应答编码失败");
             continue;
         }
@@ -356,8 +360,12 @@ pub async fn serve(state: AppState, listener: Listener, ports: Ports) -> Result<
             }
         };
 
-        if let Err(e) = sock.send_to(&out, SocketAddr::from(target)).await {
-            warn!(%target, error = %e, "发送应答失败");
+        match sock.send_to(&out, SocketAddr::from(target)).await {
+            Ok(_) => crate::state::Counters::bump(&state.counters.sent),
+            Err(e) => {
+                crate::state::Counters::bump(&state.counters.send_errors);
+                warn!(%target, error = %e, "发送应答失败");
+            }
         }
     }
 }
@@ -380,6 +388,24 @@ pub async fn reaper(state: AppState, every_secs: u64) {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_socket_cannot_bind_without_a_device() {
+        assert!(socket_for(0, Ipv4Addr::LOCALHOST, None).is_err());
+        assert!(socket_for(0, Ipv4Addr::LOCALHOST, Some("")).is_err());
+        let legacy = Listener {
+            server_ip: Ipv4Addr::LOCALHOST,
+            iface: None,
+        };
+        let resolved = resolve_listener(&legacy).unwrap();
+        let sock = socket_for(0, resolved.server_ip, resolved.iface.as_deref()).unwrap();
+        let sock = socket2::SockRef::from(&sock);
+        assert_eq!(
+            sock.device().unwrap().as_deref(),
+            resolved.iface.as_deref().map(str::as_bytes)
+        );
+    }
+
     /// 应答必须从服务端口（67）发出。
     ///
     /// 这条出过事：发送曾经是另一个绑在端口 0 上的 socket，源端口就成了
@@ -390,7 +416,9 @@ mod tests {
     async fn replies_come_from_the_server_port() {
         // 用高位端口，免得和机器上真的 DHCP 服务撞车
         const PORT: u16 = 6767;
-        let sock = socket_for(PORT, Ipv4Addr::LOCALHOST, None).expect("socket 应能创建");
+        let listener = Listener::for_local_address(Ipv4Addr::LOCALHOST).unwrap();
+        let sock = socket_for(PORT, listener.server_ip, listener.iface.as_deref())
+            .expect("socket 应能创建");
         assert_eq!(
             sock.local_addr().expect("应能取到本地地址").port(),
             PORT,
@@ -406,7 +434,9 @@ mod tests {
     #[tokio::test]
     async fn one_socket_per_listener() {
         const PORT: u16 = 6769;
-        let first = socket_for(PORT, Ipv4Addr::LOCALHOST, None).expect("第一个应能绑上");
+        let listener = Listener::for_local_address(Ipv4Addr::LOCALHOST).unwrap();
+        let first = socket_for(PORT, listener.server_ip, listener.iface.as_deref())
+            .expect("第一个应能绑上");
         let addr = first.local_addr().expect("应能取到本地地址");
 
         // 不带 SO_REUSEADDR 再绑一次，占用就应当被拒

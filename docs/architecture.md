@@ -70,7 +70,7 @@ DHCP 的难点不在收发包，而在状态机 —— 租约什么时候算过�
 2. **解码**（`dhcproto`）—— 解不出来就记 debug 日志丢弃。网络上什么都有，
    不能因为一个畸形包退出循环。
 3. **选作用域**（`ServerConfig::select_scope`）—— 直连按收包网卡的本机地址选，
-   经中继按 `giaddr` 选。两个隔离网段都用 `192.168.1.0/24` 也不会串。
+   经中继按 `giaddr` 选，单播续租按 `ciaddr` 选。已启用的作用域网段必须互不重叠。
 4. **决策**（`lessor_core::handle`）—— 纯函数。返回 `Reply`（回什么、发到哪、哪个作用域分配的）、
    `Handled`（处理了但不用回，如 RELEASE）或 `Drop`（附带原因）。
 5. **落库与广播**（`lessord::state`）—— 租约写进 `LeaseStore`，同时把处理结果推给所有
@@ -157,10 +157,15 @@ DELETE /api/leases/{scope_id}/{ip}  撤销一条租约
 GET    /api/interfaces              本机网卡
 POST   /api/discover                扫描静态 IP 设备
 GET    /api/events                  WebSocket，逐报文推送处理结果
-GET    /healthz
+GET    /healthz                     HTTP 进程存活检查
+GET    /readyz                      DHCP 就绪检查，返回 200 或 503 及 JSON 明细
 ```
 
 默认只听 `127.0.0.1:8080` —— 这是管理接口，不该暴露到网络上。
+
+使用 `--config` 的服务先原子保存配置，再应用作用域、静态保留和发现设置的修改。保存失败时，接口返回 HTTP 500 及 `error` 字段，运行中的配置继续有效。通过命令行快捷参数启动且未指定配置路径时，修改仍按临时配置处理。
+
+生产 Compose 轮询 `/readyz`。至少一个作用域已启用、所需 UDP 监听器已绑定、租约存储可写且服务已开启应答时返回 200。尚未配置、观察模式以及监听器或数据库异常时返回 503。跨 VLAN 的 Relay 可以使用任一配置的监听器，因此启用 Relay 作用域时会检查所有配置的监听器。SQLite 对单独的探针记录做提交测试，结果最多缓存 5 秒，租约写入报错会触发重新检查。`lastLeaseErrorAt` 是最近一次导致 DHCP 请求未获应答的存储错误时间（Unix 秒）。`/metrics` 另提供 `lessor_replies_sent_total`、`lessor_reply_errors_total` 与 `lessor_lease_storage_errors_total`。
 
 ## 平台差异
 
@@ -171,12 +176,12 @@ GET    /healthz
 
 | 平台 | 收包绑定 | 能否隔离 | 地址配置 |
 | --- | --- | --- | --- |
-| Linux | `0.0.0.0:67` + `SO_BINDTODEVICE` | 要给 `--iface`，否则不能 | `ip` |
+| Linux | `0.0.0.0:67` + `SO_BINDTODEVICE` | 按监听地址自动确定唯一网卡；可给 `--iface` 明确指定 | `ip` |
 | Windows | 直接绑本机地址 `:67` | 能 —— 实测受限广播会被投递 | `netsh` |
 | macOS / BSD | 只能 `0.0.0.0:67` | **不能**，没有等价原语 | `ifconfig` |
 
 启动日志里的 `isolated` 字段如实反映当前监听器的情况，做不到隔离时告警。
-这个判断**不能只看平台** —— Linux 上没给网卡名时同样做不到。
+Linux 会在创建 socket 前解析并核对网卡，无法确定归属时暂停监听并重试。
 
 **收发必须共用一个 socket。** 拆成两个都绑 67 的话，Linux 上单播包会被投给绑了具体地址的
 那一个；收包 socket 绑的是通配地址，于是 RENEWING 阶段的续租请求会落到只写不读的那个

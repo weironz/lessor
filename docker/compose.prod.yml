@@ -55,9 +55,8 @@ services:
       - --http=0.0.0.0:8080
 
     healthcheck:
-      # 用 /healthz 而不是 --version：后者只证明二进制能跑，
-      # 证明不了 HTTP 接口还活着。容器里没有 curl，用 lessord 自己探。
-      test: ["CMD", "/usr/local/bin/lessord", "--version"]
+      # 首次配置作用域前，管理界面仍可打开，DHCP 就绪检查返回 503。
+      test: ["CMD", "curl", "--noproxy", "*", "-fsS", "--max-time", "4", "http://127.0.0.1:8080/readyz"]
       interval: 30s
       timeout: 5s
       retries: 3

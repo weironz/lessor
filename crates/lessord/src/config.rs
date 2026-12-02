@@ -3,8 +3,12 @@
 //! 作用域描述"这个网段该怎么发地址"，监听器描述"本机在这个网段上是谁"。
 //! 两者分开是因为同一份作用域配置可能被不同机器复用，而本机地址是机器相关的。
 
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use lessor_core::{Range, Reservation, Scope};
@@ -46,10 +50,90 @@ pub struct Listener {
     /// 本机在该网段上的地址。用作 option 54（server identifier），
     /// 也是选作用域和发包时的源地址。
     pub server_ip: Ipv4Addr,
-    /// 网卡名。仅 Linux 生效（`SO_BINDTODEVICE`）—— 有了它，
-    /// 每个监听器只会收到自己那块网卡上的广播，多网卡场景才真正干净。
+    /// Linux 的 SO_BINDTODEVICE 网卡名。省略时按 server_ip 确定唯一归属。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub iface: Option<String>,
+}
+
+impl Listener {
+    pub fn for_local_address(server_ip: Ipv4Addr) -> Result<Self> {
+        let listener = Self {
+            server_ip,
+            iface: None,
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let iface = Some(listener.linux_iface()?);
+            Ok(Self { iface, ..listener })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            lessor_net::interface_with_address(server_ip)?
+                .with_context(|| format!("本机没有监听地址 {server_ip}"))?;
+            Ok(listener)
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn owning_interface<'a>(&self, interfaces: &'a [lessor_net::Interface]) -> Result<&'a str> {
+        let mut owners = interfaces
+            .iter()
+            .filter(|iface| iface.ipv4.iter().any(|ip| ip.addr == self.server_ip));
+        if let Some(name) = &self.iface {
+            return owners
+                .find(|iface| iface.name == *name)
+                .map(|iface| iface.name.as_str())
+                .with_context(|| format!("网卡 {name} 没有监听地址 {}", self.server_ip));
+        }
+        let owner = owners
+            .next()
+            .with_context(|| format!("本机没有监听地址 {}", self.server_ip))?;
+        if owners.next().is_some() {
+            bail!("多块网卡拥有监听地址 {}，请显式指定 iface", self.server_ip);
+        }
+        Ok(&owner.name)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn linux_iface(&self) -> Result<String> {
+        Ok(self
+            .owning_interface(&lessor_net::interfaces()?)?
+            .to_owned())
+    }
+}
+
+/// DHCP 按地址选作用域，giaddr 命中的远端子网往往没有任何本机监听地址。
+pub fn scope_conflict<'a>(
+    candidate: &Scope,
+    others: impl Iterator<Item = &'a Scope>,
+    listeners: &[Listener],
+) -> Option<String> {
+    for other in others {
+        if candidate.enabled
+            && other.enabled
+            && (candidate.contains(other.subnet) || other.contains(candidate.subnet))
+        {
+            return Some(format!(
+                "已启用的作用域「{}」({}/{}) 与「{}」({}/{}) 网段重叠",
+                candidate.name,
+                candidate.subnet,
+                candidate.prefix,
+                other.name,
+                other.subnet,
+                other.prefix
+            ));
+        }
+        if listeners
+            .iter()
+            .any(|l| candidate.contains(l.server_ip) && other.contains(l.server_ip))
+        {
+            return Some(format!(
+                "作用域「{}」与「{}」同时覆盖同一个监听地址",
+                candidate.name, other.name
+            ));
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,6 +145,30 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn save(&self, path: &Path) -> Result<()> {
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let text = serde_json::to_vec_pretty(self)?;
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).context("无法创建配置临时文件")?;
+        let written = file.write_all(&text).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written
+            .context("无法写入配置临时文件")
+            .and_then(|()| fs::rename(&tmp, path).context("无法替换配置文件"));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("读不到配置文件 {}", path.display()))?;
@@ -85,7 +193,17 @@ impl Config {
 
         let mut problems = Vec::new();
 
+        let mut listener_ips = HashSet::new();
+        for l in &self.listeners {
+            if !listener_ips.insert(l.server_ip) {
+                problems.push(format!("监听地址 {} 重复", l.server_ip));
+            }
+        }
+        let mut scope_ids = HashSet::new();
         for s in &self.scopes {
+            if !scope_ids.insert(s.id) {
+                problems.push(format!("作用域 ID {} 重复", s.id));
+            }
             for e in s.validate() {
                 problems.push(format!("作用域 {}（{}）: {e}", s.name, s.id));
             }
@@ -131,20 +249,9 @@ impl Config {
             }
         }
 
-        // 两个作用域覆盖同一个监听器地址会导致选谁不确定
-        for l in &self.listeners {
-            let hits: Vec<&str> = self
-                .scopes
-                .iter()
-                .filter(|s| s.contains(l.server_ip))
-                .map(|s| s.name.as_str())
-                .collect();
-            if hits.len() > 1 {
-                problems.push(format!(
-                    "监听器 {} 同时落在多个作用域里（{}），无法确定用哪个",
-                    l.server_ip,
-                    hits.join("、")
-                ));
+        for (i, scope) in self.scopes.iter().enumerate() {
+            if let Some(error) = scope_conflict(scope, self.scopes[..i].iter(), &self.listeners) {
+                problems.push(error);
             }
         }
 
@@ -313,6 +420,61 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_listener_and_scope_keys_are_rejected() {
+        let mut cfg = quick();
+        cfg.listeners.push(cfg.listeners[0].clone());
+        let mut relay = Scope::new(cfg.scopes[0].id.0, "relay", ip(10, 2, 0, 0), 24);
+        relay.via_relay = true;
+        relay
+            .pools
+            .push(Range::new(ip(10, 2, 0, 10), ip(10, 2, 0, 20)).unwrap());
+        cfg.scopes.push(relay);
+        let error = cfg.check().unwrap_err().to_string();
+        assert!(error.contains("监听地址") && error.contains("作用域 ID"));
+    }
+
+    #[test]
+    fn linux_listener_requires_unique_or_explicit_address_owner() {
+        let addr = ip(192, 0, 2, 1);
+        let iface = |name: &str| lessor_net::Interface {
+            name: name.into(),
+            index: None,
+            mac: None,
+            ipv4: vec![lessor_net::Ipv4Cidr { addr, prefix: 24 }],
+            is_loopback: false,
+            has_address: true,
+        };
+        let mut listener = Listener {
+            server_ip: addr,
+            iface: None,
+        };
+        let ifaces = [iface("eth0"), iface("eth1")];
+        assert_eq!(listener.owning_interface(&ifaces[..1]).unwrap(), "eth0");
+        assert!(listener.owning_interface(&[]).is_err());
+        assert!(listener.owning_interface(&ifaces).is_err());
+        listener.iface = Some("eth1".into());
+        assert_eq!(listener.owning_interface(&ifaces).unwrap(), "eth1");
+        assert!(listener.owning_interface(&ifaces[..1]).is_err());
+    }
+
+    #[test]
+    fn overlapping_remote_relay_cidrs_are_rejected_regardless_of_order() {
+        let mut c = quick();
+        let mut relay = Scope::new(2, "site", ip(10, 20, 0, 0), 16);
+        relay.via_relay = true;
+        relay.pools = vec![Range::new(ip(10, 20, 0, 10), ip(10, 20, 0, 20)).unwrap()];
+        let mut rack = Scope::new(3, "rack", ip(10, 20, 1, 0), 24);
+        rack.via_relay = true;
+        rack.pools = vec![Range::new(ip(10, 20, 1, 10), ip(10, 20, 1, 20)).unwrap()];
+        c.scopes.extend([relay, rack]);
+        assert!(c.check().unwrap_err().to_string().contains("网段重叠"));
+        c.scopes.reverse();
+        assert!(c.check().unwrap_err().to_string().contains("网段重叠"));
+        c.scopes[0].enabled = false;
+        c.check().unwrap();
+    }
+
+    #[test]
     fn a_scope_without_a_listener_is_rejected() {
         let mut c = quick();
         c.listeners[0].server_ip = ip(10, 0, 0, 1);
@@ -355,7 +517,7 @@ mod tests {
         dup.name = "另一个".into();
         c.scopes.push(dup);
         let err = c.check().unwrap_err().to_string();
-        assert!(err.contains("同时落在多个作用域"), "实际: {err}");
+        assert!(err.contains("网段重叠"), "实际: {err}");
     }
 
     #[test]
