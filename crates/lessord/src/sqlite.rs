@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use lessor_core::lease::{Lease, LeaseState, UnixTime};
 use lessor_core::store::StoreError;
-use lessor_core::{ClientId, LeaseStore, ScopeId};
+use lessor_core::{ClientId, LeaseStore, MacAddr, ScopeId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 #[cfg(test)]
@@ -53,6 +53,7 @@ impl SqliteStore {
                  scope_id     INTEGER NOT NULL,
                  ip           TEXT    NOT NULL,
                  client       TEXT    NOT NULL,
+                 mac          TEXT,
                  state        TEXT    NOT NULL,
                  expires_at   INTEGER NOT NULL,
                  hostname     TEXT,
@@ -69,6 +70,21 @@ impl SqliteStore {
              );",
         )
         .context("租约库结构不对 —— 可能是别的程序的文件")?;
+
+        // 兼容旧版本创建的租约库：缺少 mac 列时原地补齐，不丢历史租约。
+        let has_mac: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(leases)")
+                .context("读取租约表结构失败")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .context("读取租约表列信息失败")?;
+            cols.filter_map(Result::ok).any(|name| name == "mac")
+        };
+        if !has_mac {
+            conn.execute("ALTER TABLE leases ADD COLUMN mac TEXT", [])
+                .context("升级租约表结构（添加 mac 列）失败")?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -120,10 +136,20 @@ impl SqliteStore {
     fn row_to_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
         let ip: String = row.get("ip")?;
         let client: String = row.get("client")?;
+        let parsed_client = parse_client(&client);
+        let mac: Option<String> = row.get("mac")?;
+        let parsed_mac =
+            mac.as_deref()
+                .and_then(|s| s.parse::<MacAddr>().ok())
+                .or(match &parsed_client {
+                    ClientId::Mac(m) => Some(*m),
+                    ClientId::Opt61(_) => None,
+                });
         let state: String = row.get("state")?;
         Ok(Lease {
             ip: ip.parse().unwrap_or(Ipv4Addr::UNSPECIFIED),
-            client: parse_client(&client),
+            client: parsed_client,
+            mac: parsed_mac,
             scope_id: ScopeId(row.get::<_, i64>("scope_id")? as u32),
             state: parse_state(&state),
             expires_at: row.get::<_, i64>("expires_at")? as UnixTime,
@@ -135,14 +161,14 @@ impl SqliteStore {
     }
 }
 
-/// 客户端标识的文本形式。`ClientId` 的 `Display`/`FromStr` 已经是稳定的
-/// 往返形式（MAC 或 `opt61:` 前缀的十六进制），直接复用。
+/// 客户端标识的文本形式。`ClientId` 的 `Display` 是稳定的
+/// 往返形式（MAC 或 `id:` 前缀的十六进制），直接复用。
 fn client_text(c: &ClientId) -> String {
     c.to_string()
 }
 
 fn parse_client(s: &str) -> ClientId {
-    if let Some(hex) = s.strip_prefix("opt61:") {
+    if let Some(hex) = s.strip_prefix("id:").or_else(|| s.strip_prefix("opt61:")) {
         let bytes: Option<Vec<u8>> = (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
@@ -221,10 +247,11 @@ impl LeaseStore for SqliteStore {
     fn insert(&mut self, lease: Lease) {
         let _ = self.lock().execute(
             "INSERT INTO leases
-                 (scope_id, ip, client, state, expires_at, hostname, vendor_class, created_at, last_seen)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 (scope_id, ip, client, mac, state, expires_at, hostname, vendor_class, created_at, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT (scope_id, ip) DO UPDATE SET
                  client = excluded.client,
+                 mac = excluded.mac,
                  state = excluded.state,
                  expires_at = excluded.expires_at,
                  hostname = excluded.hostname,
@@ -235,6 +262,7 @@ impl LeaseStore for SqliteStore {
                 lease.scope_id.0 as i64,
                 lease.ip.to_string(),
                 client_text(&lease.client),
+                lease.mac.map(|m| m.to_string()),
                 state_text(lease.state),
                 lease.expires_at as i64,
                 lease.hostname,
@@ -252,26 +280,29 @@ impl LeaseStore for SqliteStore {
     /// 同一条语句里，两个实例并发执行时由数据库串行化，不会同时成功。
     fn try_claim(&mut self, lease: Lease, now: UnixTime) -> Result<bool, StoreError> {
         let client = client_text(&lease.client);
+        let mac = lease.mac.map(|m| m.to_string());
         let conn = self.lock();
         let result = conn.execute(
                 "INSERT INTO leases
-                     (scope_id, ip, client, state, expires_at, hostname, vendor_class, created_at, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     (scope_id, ip, client, mac, state, expires_at, hostname, vendor_class, created_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT (scope_id, ip) DO UPDATE SET
                      client = excluded.client,
+                     mac = excluded.mac,
                      state = excluded.state,
                      expires_at = excluded.expires_at,
                      hostname = excluded.hostname,
                      vendor_class = excluded.vendor_class,
                      created_at = excluded.created_at,
                      last_seen = excluded.last_seen
-                 WHERE leases.expires_at <= ?10
+                 WHERE leases.expires_at <= ?11
                     OR (leases.client = excluded.client AND leases.state != 'declined'
                         AND NOT (leases.state = 'bound' AND excluded.state = 'offered'))",
                 params![
                     lease.scope_id.0 as i64,
                     lease.ip.to_string(),
                     client,
+                    mac,
                     state_text(lease.state),
                     lease.expires_at as i64,
                     lease.hostname,
@@ -418,5 +449,80 @@ mod readiness_tests {
         *db.last_probe.lock().unwrap() = None;
         assert!(db.check_writable());
         assert_eq!(db.count(), 0);
+    }
+
+    #[test]
+    fn opt61_client_id_and_hardware_mac_roundtrip_in_sqlite() {
+        let mut db = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let mac = MacAddr([0x9c, 0x6b, 0x00, 0xb5, 0xfe, 0x9b]);
+        let opt61 = vec![
+            0xff, 0xb6, 0x22, 0x0f, 0xeb, 0x00, 0x02, 0x00, 0x00, 0xab, 0x11,
+        ];
+        let lease = Lease {
+            ip: Ipv4Addr::new(10, 2, 10, 5),
+            client: ClientId::Opt61(opt61.clone()),
+            mac: Some(mac),
+            scope_id: ScopeId(1),
+            state: LeaseState::Bound,
+            expires_at: 4000,
+            hostname: Some("asrr".into()),
+            vendor_class: None,
+            created_at: 100,
+            last_seen: 200,
+        };
+        assert!(db.try_claim(lease.clone(), 200).unwrap());
+        let loaded = db.get_by_ip(ScopeId(1), lease.ip).unwrap();
+        assert_eq!(loaded.client, ClientId::Opt61(opt61));
+        assert_eq!(loaded.mac, Some(mac));
+        assert_eq!(db.get_by_client(ScopeId(1), &loaded.client), Some(loaded));
+    }
+
+    #[test]
+    fn opens_legacy_database_without_mac_column() {
+        let dir = std::env::temp_dir().join(format!(
+            "lessor-legacy-mac-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE leases (
+                     scope_id     INTEGER NOT NULL,
+                     ip           TEXT    NOT NULL,
+                     client       TEXT    NOT NULL,
+                     state        TEXT    NOT NULL,
+                     expires_at   INTEGER NOT NULL,
+                     hostname     TEXT,
+                     vendor_class TEXT,
+                     created_at   INTEGER NOT NULL,
+                     last_seen    INTEGER NOT NULL,
+                     PRIMARY KEY (scope_id, ip)
+                 );
+                 INSERT INTO leases VALUES
+                     (1, '10.2.10.3', '9c:6b:00:b5:fe:9b', 'bound', 4000, 'asrr', NULL, 100, 200);",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let loaded = store
+            .get_by_ip(ScopeId(1), Ipv4Addr::new(10, 2, 10, 3))
+            .unwrap();
+        assert_eq!(
+            loaded.mac,
+            Some(MacAddr([0x9c, 0x6b, 0x00, 0xb5, 0xfe, 0x9b]))
+        );
     }
 }

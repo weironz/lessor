@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::addr::ClientId;
+use crate::addr::{ClientId, MacAddr};
 use crate::scope::ScopeId;
 
 /// Unix 时间戳（秒）。核心逻辑不读时钟 —— 时间一律由调用方传入，
@@ -29,6 +29,13 @@ pub enum LeaseState {
 pub struct Lease {
     pub ip: Ipv4Addr,
     pub client: ClientId,
+    /// 客户端硬件 MAC（来自报文 chaddr，或由以太网类 client id 推导）。
+    ///
+    /// 当客户端发送非以太网形式的 option 61（如 systemd-networkd / OpenBMC
+    /// 的 RFC 4361 DUID）时，`client` 是不透明字节串；单独保留硬件 MAC 让
+    /// 现场界面仍能直接与机箱标签上的 MAC 核对。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mac: Option<MacAddr>,
     /// 归属的作用域。多网卡场景下同一个 IP 可能在不同作用域里有不同含义，
     /// 租约必须记住自己是谁发的。
     pub scope_id: ScopeId,
@@ -85,6 +92,7 @@ mod tests {
         Lease {
             ip: Ipv4Addr::new(10, 0, 0, 5),
             client: ClientId::Mac(MacAddr([0, 1, 2, 3, 4, 5])),
+            mac: Some(MacAddr([0, 1, 2, 3, 4, 5])),
             scope_id: ScopeId(1),
             state,
             expires_at,

@@ -358,6 +358,10 @@ mod tests {
         Lease {
             ip: ip_addr,
             client: c.clone(),
+            mac: match c {
+                ClientId::Mac(m) => Some(*m),
+                ClientId::Opt61(_) => None,
+            },
             scope_id: sid,
             state: LeaseState::Bound,
             expires_at: expires,

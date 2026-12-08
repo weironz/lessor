@@ -158,6 +158,16 @@ pub fn client_id_of(msg: &Message) -> Option<ClientId> {
     Some(ClientId::from_parts(opt61, mac))
 }
 
+/// 提取客户端硬件 MAC（优先读 chaddr，全零时回退到以太网类 ClientId）。
+fn hardware_mac(msg: &Message, client: &ClientId) -> Option<MacAddr> {
+    MacAddr::from_slice(msg.chaddr())
+        .filter(|m| !m.is_zero())
+        .or(match client {
+            ClientId::Mac(m) if !m.is_zero() => Some(*m),
+            _ => None,
+        })
+}
+
 fn requested_ip(msg: &Message) -> Option<Ipv4Addr> {
     match msg.opts().get(OptionCode::RequestedIpAddress) {
         Some(DhcpOption::RequestedIpAddress(ip)) => Some(*ip),
@@ -422,6 +432,7 @@ fn on_discover<S: LeaseStore + ?Sized>(
     // 客户端不跟进 REQUEST 的话，很快就会被回收。
     let hostname = hostname(req);
     let vendor_class = vendor_class(req);
+    let mac = hardware_mac(req, client);
     let alloc = allocate(
         scope,
         store,
@@ -431,6 +442,7 @@ fn on_discover<S: LeaseStore + ?Sized>(
         |ip| Lease {
             ip,
             client: client.clone(),
+            mac,
             scope_id: scope.id,
             state: LeaseState::Offered,
             expires_at: ctx.now + u64::from(scope.offer_secs),
@@ -517,10 +529,12 @@ fn on_request<S: LeaseStore + ?Sized>(
 
     let lease_secs = requested_lease_secs(req, scope);
     // 续租要保留最初的分配时间，界面上才看得出这台机器跟了多久
-    let created_at = match store.try_get_by_client(scope.id, client) {
-        Ok(lease) => lease.map_or(ctx.now, |l| l.created_at),
+    let existing = match store.try_get_by_client(scope.id, client) {
+        Ok(lease) => lease,
         Err(_) => return Outcome::Drop(DropReason::StorageUnavailable),
     };
+    let created_at = existing.as_ref().map_or(ctx.now, |l| l.created_at);
+    let mac = hardware_mac(req, client).or_else(|| existing.and_then(|l| l.mac));
 
     let hostname = hostname(req);
     let vendor_class = vendor_class(req);
@@ -533,6 +547,7 @@ fn on_request<S: LeaseStore + ?Sized>(
         |ip| Lease {
             ip,
             client: client.clone(),
+            mac,
             scope_id: scope.id,
             state: LeaseState::Bound,
             expires_at: ctx.now + u64::from(lease_secs),
@@ -574,6 +589,7 @@ fn on_decline<S: LeaseStore + ?Sized>(
     store.insert(Lease {
         ip: bad,
         client: client.clone(),
+        mac: hardware_mac(req, client),
         scope_id: scope.id,
         state: LeaseState::Declined,
         expires_at: ctx.now + u64::from(scope.decline_quarantine_secs),

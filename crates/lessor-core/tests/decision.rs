@@ -101,6 +101,7 @@ fn bound(ip_addr: Ipv4Addr, client: u8, expires: u64) -> Lease {
     Lease {
         ip: ip_addr,
         client: ClientId::Mac(MacAddr(mac(client))),
+        mac: Some(MacAddr(mac(client))),
         scope_id: SID,
         state: LeaseState::Bound,
         expires_at: expires,
@@ -945,6 +946,7 @@ fn clearing_one_scope_leaves_others_alone() {
     t.insert(Lease {
         ip: Ipv4Addr::new(10, 0, 0, 10),
         client: ClientId::Mac(MacAddr(mac(2))),
+        mac: Some(MacAddr(mac(2))),
         scope_id: ScopeId(2),
         state: LeaseState::Bound,
         expires_at: 9999,
@@ -1017,6 +1019,7 @@ fn renewal_from_a_relayed_client_finds_its_own_scope() {
     t.insert(Lease {
         ip: held,
         client: ClientId::Mac(MacAddr(mac(1))),
+        mac: Some(MacAddr(mac(1))),
         scope_id: ScopeId(2),
         state: LeaseState::Bound,
         expires_at: 4000,
@@ -1125,4 +1128,36 @@ fn direct_clients_get_no_option_82() {
     let out = handle(&c, &mut t, &req(MessageType::Discover, 1), ctx(100));
     let r = out.reply().unwrap();
     assert_eq!(r.msg.opts().get(OptionCode::RelayAgentInformation), None);
+}
+
+#[test]
+fn option_61_duid_lease_still_preserves_hardware_mac() {
+    // OpenBMC / systemd-networkd 发 RFC 4361 DUID（0xff + IAID + DUID），
+    // 租约索引仍走 option 61，同时保留 chaddr 里的硬件 MAC 方便现场核对。
+    let (c, mut t) = (cfg(), MemoryStore::new());
+    let duid = vec![
+        0xff, 0xb6, 0x22, 0x0f, 0xeb, 0x00, 0x02, 0x00, 0x00, 0xab, 0x11,
+    ];
+
+    let mut d = req(MessageType::Discover, 7);
+    d.opts_mut()
+        .insert(DhcpOption::ClientIdentifier(duid.clone()));
+    let offered = handle(&c, &mut t, &d, ctx(100))
+        .reply()
+        .unwrap()
+        .msg
+        .yiaddr();
+
+    let mut r = req(MessageType::Request, 7);
+    r.opts_mut()
+        .insert(DhcpOption::ClientIdentifier(duid.clone()));
+    r.opts_mut().insert(DhcpOption::RequestedIpAddress(offered));
+    r.opts_mut().insert(DhcpOption::ServerIdentifier(SERVER));
+    let out = handle(&c, &mut t, &r, ctx(101));
+    let ack = out.reply().unwrap();
+    assert_eq!(msg_type(&ack.msg), MessageType::Ack);
+
+    let lease = t.get_by_ip(SID, offered).unwrap();
+    assert_eq!(lease.client, ClientId::Opt61(duid));
+    assert_eq!(lease.mac, Some(MacAddr(mac(7))));
 }
