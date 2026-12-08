@@ -320,6 +320,7 @@ impl Inner {
 pub enum ConfigChangeError {
     Invalid(Vec<String>),
     NotFound(String),
+    Conflict(String),
     Persist,
 }
 
@@ -509,6 +510,8 @@ pub struct ScopeStatus {
     pub pool_start: Option<Ipv4Addr>,
     pub pool_end: Option<Ipv4Addr>,
     pub router: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub dns: Vec<Ipv4Addr>,
     pub lease_secs: u32,
     /// 本机在该网段上的地址。经中继服务的网段这里是 `None` ——
     /// 那不是配漏了，见下面的 `via_relay`。
@@ -1225,6 +1228,7 @@ impl AppState {
                     pool_start: s.pools.first().map(|pool| pool.start),
                     pool_end: s.pools.first().map(|pool| pool.end),
                     router: s.router,
+                    dns: s.dns.clone(),
                     lease_secs: s.lease_secs,
                     server_ip,
                     listener_present,
@@ -1479,6 +1483,77 @@ impl AppState {
         Ok(id)
     }
 
+    pub async fn scope_reservations(&self, id: ScopeId) -> Option<Vec<lessor_core::Reservation>> {
+        let g = self.inner.read().await;
+        g.server.scope(id).map(|scope| scope.reservations.clone())
+    }
+
+    pub async fn scope_http_url(&self, id: ScopeId) -> Option<(Ipv4Addr, u8, Option<String>)> {
+        let g = self.inner.read().await;
+        g.server.scope(id).map(|scope| {
+            (
+                scope.subnet,
+                scope.prefix,
+                scope.boot.as_ref().and_then(|b| b.http_url.clone()),
+            )
+        })
+    }
+
+    pub async fn patch_scope_http_url(
+        &self,
+        id: ScopeId,
+        http_url: Option<String>,
+        expected: Option<Option<String>>,
+    ) -> Result<(), ConfigChangeError> {
+        let mut g = self.inner.write().await;
+        let Some(index) = g.server.scopes.iter().position(|s| s.id == id) else {
+            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
+        };
+        let mut next = g.server.scopes[index].clone();
+        if let Some(exp) = expected {
+            let current = next.boot.as_ref().and_then(|b| b.http_url.as_deref());
+            let exp_norm = exp.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if current != exp_norm {
+                return Err(ConfigChangeError::Conflict(format!(
+                    "httpUrl 已被并发修改：当前为 {}，期望为 {}",
+                    current.unwrap_or("null"),
+                    exp_norm.unwrap_or("null")
+                )));
+            }
+        }
+
+        let next_url = http_url
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        match next_url {
+            Some(url) => {
+                let boot = next.boot.get_or_insert_with(Default::default);
+                boot.http_url = Some(url);
+            }
+            None => {
+                if let Some(boot) = next.boot.as_mut() {
+                    boot.http_url = None;
+                    if boot.is_empty() {
+                        next.boot = None;
+                    }
+                }
+            }
+        }
+
+        let problems = next.boot_problems();
+        if !problems.is_empty() {
+            return Err(ConfigChangeError::Invalid(problems));
+        }
+
+        let mut config = g.config();
+        config.scopes[index] = next;
+        self.commit_config(&mut g, config)?;
+        drop(g);
+
+        self.emit(Event::ScopesChanged);
+        Ok(())
+    }
+
     /// 改一个作用域的可变部分。
     ///
     /// 直连作用域允许原地切换本机监听地址与前缀：会自动拉起新监听器、
@@ -1490,9 +1565,7 @@ impl AppState {
     ) -> Result<(), ConfigChangeError> {
         let mut g = self.inner.write().await;
         let Some(index) = g.server.scopes.iter().position(|s| s.id == id) else {
-            return Err(ConfigChangeError::Invalid(vec![format!(
-                "没有 {id} 这个作用域"
-            )]));
+            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
         };
 
         // 改在副本上验证，通过了才落回去 —— 免得校验失败时留下半改的状态
@@ -1724,9 +1797,7 @@ impl AppState {
         }
         let mut next = g.config();
         let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
-            return Err(ConfigChangeError::Invalid(vec![format!(
-                "没有 {id} 这个作用域"
-            )]));
+            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
         };
 
         // 同一个客户端只保留一条，重复配等于改

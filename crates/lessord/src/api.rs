@@ -13,7 +13,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{any, delete, get, patch, post};
 use lessor_core::{ClientId, Lease, LeaseState, ScopeId};
 use lessor_net::Ipv4Cidr;
 use serde::{Deserialize, Serialize};
@@ -42,14 +42,26 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/lease-candidates", get(get_relay_lease_candidates))
         .route("/api/v1/scopes/{id}/discover", post(post_scope_discover))
         .route("/api/v1/scopes/{id}/devices", get(get_scope_devices))
-        .route("/api/scopes", post(post_scope))
-        .route("/api/scopes/{id}", patch(patch_scope).delete(delete_scope))
-        .route("/api/scopes/{id}/reservations", post(post_reservation))
+        .route("/api/scopes", get(get_scopes).post(post_scope))
+        .route(
+            "/api/scopes/{id}",
+            get(get_scope).patch(patch_scope).delete(delete_scope),
+        )
+        .route(
+            "/api/scopes/{id}/reservations",
+            get(get_reservations).post(post_reservation),
+        )
         .route(
             "/api/scopes/{id}/reservations/{client}",
             delete(delete_reservation),
         )
+        .route(
+            "/api/scopes/{id}/boot/http-url",
+            get(get_scope_http_url).patch(patch_scope_http_url),
+        )
         .route("/api/events", get(events))
+        .route("/api", any(api_not_found))
+        .route("/api/{*rest}", any(api_not_found))
         // 写操作的守卫。放在路由之后、fallback 之前 ——
         // 前端资源和只读接口不受影响。
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
@@ -303,6 +315,96 @@ async fn delete_scope(State(state): State<AppState>, Path(id): Path<u32>) -> Res
     }
 }
 
+async fn get_scopes(State(state): State<AppState>) -> Json<Vec<ScopeStatus>> {
+    Json(state.scope_status().await)
+}
+
+async fn get_scope(State(state): State<AppState>, Path(id): Path<u32>) -> Response {
+    let scope_id = ScopeId(id);
+    match state
+        .scope_status()
+        .await
+        .into_iter()
+        .find(|scope| scope.id == scope_id)
+    {
+        Some(scope) => Json(scope).into_response(),
+        None => not_found(&format!("没有 {scope_id} 这个作用域")),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeHttpUrl {
+    subnet: Ipv4Addr,
+    prefix: u8,
+    http_url: Option<String>,
+}
+
+async fn get_scope_http_url(State(state): State<AppState>, Path(id): Path<u32>) -> Response {
+    let scope_id = ScopeId(id);
+    match state.scope_http_url(scope_id).await {
+        Some((subnet, prefix, http_url)) => Json(ScopeHttpUrl {
+            subnet,
+            prefix,
+            http_url,
+        })
+        .into_response(),
+        None => not_found(&format!("没有 {scope_id} 这个作用域")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchHttpUrlReq {
+    #[serde(default, deserialize_with = "double_option")]
+    http_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    expected: Option<Option<String>>,
+}
+
+async fn patch_scope_http_url(
+    State(state): State<AppState>,
+    Path(id): Path<u32>,
+    Json(req): Json<PatchHttpUrlReq>,
+) -> Response {
+    let Some(http_url) = req.http_url else {
+        return bad_request("缺少 httpUrl 字段");
+    };
+    match state
+        .patch_scope_http_url(ScopeId(id), http_url, req.expected)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => config_change_error(error),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReservationItem {
+    client: String,
+    ip: Ipv4Addr,
+    hostname: Option<String>,
+}
+
+async fn get_reservations(State(state): State<AppState>, Path(id): Path<u32>) -> Response {
+    let scope_id = ScopeId(id);
+    match state.scope_reservations(scope_id).await {
+        Some(list) => {
+            let items: Vec<ReservationItem> = list
+                .into_iter()
+                .map(|r| ReservationItem {
+                    client: r.client.to_string(),
+                    ip: r.ip,
+                    hostname: r.hostname,
+                })
+                .collect();
+            Json(items).into_response()
+        }
+        None => not_found(&format!("没有 {scope_id} 这个作用域")),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NewReservation {
@@ -376,10 +478,25 @@ fn bad_request(msg: &str) -> Response {
         .into_response()
 }
 
+fn not_found(msg: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ApiError {
+            error: msg.to_owned(),
+        }),
+    )
+        .into_response()
+}
+
+async fn api_not_found() -> Response {
+    not_found("接口不存在")
+}
+
 fn config_change_error(error: ConfigChangeError) -> Response {
     let (status, error) = match error {
         ConfigChangeError::Invalid(problems) => (StatusCode::BAD_REQUEST, problems.join("；")),
         ConfigChangeError::NotFound(message) => (StatusCode::NOT_FOUND, message),
+        ConfigChangeError::Conflict(message) => (StatusCode::CONFLICT, message),
         ConfigChangeError::Persist => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "配置保存失败，本次修改未生效。请检查配置目录权限、存储空间和服务日志后重试。".into(),
@@ -942,6 +1059,10 @@ async fn pump(mut socket: WebSocket, st: AppState) {
 // ---------- 前端资源 ----------
 
 async fn serve_ui(uri: Uri) -> Response {
+    if uri.path() == "/api" || uri.path().starts_with("/api/") {
+        return api_not_found().await;
+    }
+
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
 
@@ -1229,5 +1350,192 @@ mod tests {
             result.devices[0].confidence,
             DeviceConfidence::Confirmed
         ));
+    }
+
+    async fn http_call(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, HashMap<String, String>, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.unwrap_or("");
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if body.is_some() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(payload);
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
+        let mut lines = head.lines();
+        let status_line = lines.next().unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        (status, headers, resp_body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn rest_read_write_consistency_cas_and_api_404() {
+        let mut scope = lessor_core::Scope::new(1, "b200-pxe", Ipv4Addr::new(192, 168, 1, 0), 24);
+        scope.pools.push(
+            lessor_core::Range::new(
+                Ipv4Addr::new(192, 168, 1, 10),
+                Ipv4Addr::new(192, 168, 1, 20),
+            )
+            .unwrap(),
+        );
+        scope.reservations.push(lessor_core::Reservation {
+            client: parse_client("ac:1f:6b:8e:00:01").unwrap(),
+            ip: Ipv4Addr::new(192, 168, 1, 50),
+            hostname: Some("node-01".into()),
+        });
+        let state = AppState::new(crate::config::Config {
+            listeners: Vec::new(),
+            scopes: vec![scope],
+            discovery: Default::default(),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        // 1. GET /api/scopes 与 GET /api/scopes/{id}
+        let (code, _, body) = http_call(addr, "GET", "/api/scopes", None).await;
+        assert_eq!(code, 200);
+        let scopes: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(scopes.as_array().unwrap().len(), 1);
+        assert_eq!(scopes[0]["id"], 1);
+        assert_eq!(scopes[0]["name"], "b200-pxe");
+
+        let (code, _, body) = http_call(addr, "GET", "/api/scopes/1", None).await;
+        assert_eq!(code, 200);
+        let one: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(one["subnet"], "192.168.1.0");
+
+        let (code, _, body) = http_call(addr, "GET", "/api/scopes/999", None).await;
+        assert_eq!(code, 404);
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"].is_string());
+
+        // 2. GET /api/scopes/{id}/reservations 返回扁平字符串 client 兼容 ZeroRack 契约
+        let (code, _, body) = http_call(addr, "GET", "/api/scopes/1/reservations", None).await;
+        assert_eq!(code, 200);
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            list,
+            serde_json::json!([{
+                "client": "ac:1f:6b:8e:00:01",
+                "ip": "192.168.1.50",
+                "hostname": "node-01"
+            }])
+        );
+
+        let (code, _, _) = http_call(addr, "GET", "/api/scopes/999/reservations", None).await;
+        assert_eq!(code, 404);
+
+        // 3. GET / PATCH /api/scopes/{id}/boot/http-url 与 CAS 校验
+        let (code, _, body) = http_call(addr, "GET", "/api/scopes/1/boot/http-url", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "subnet": "192.168.1.0",
+                "prefix": 24,
+                "httpUrl": null
+            })
+        );
+
+        let (code, _, _) = http_call(
+            addr,
+            "PATCH",
+            "/api/scopes/1/boot/http-url",
+            Some(r#"{"httpUrl":"http://192.168.1.1:8081/bootx64.efi","expected":null}"#),
+        )
+        .await;
+        assert_eq!(code, 204);
+
+        let (code, _, body) = http_call(addr, "GET", "/api/scopes/1/boot/http-url", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["httpUrl"],
+            "http://192.168.1.1:8081/bootx64.efi"
+        );
+
+        // CAS 不匹配必须返回 409 Conflict 且不能覆盖原值
+        let (code, _, body) = http_call(
+            addr,
+            "PATCH",
+            "/api/scopes/1/boot/http-url",
+            Some(r#"{"httpUrl":"http://192.168.1.1:8081/other.efi","expected":"http://stale"}"#),
+        )
+        .await;
+        assert_eq!(code, 409);
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"].is_string());
+
+        let (code, _, body) = http_call(addr, "GET", "/api/scopes/1/boot/http-url", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["httpUrl"],
+            "http://192.168.1.1:8081/bootx64.efi"
+        );
+
+        // CAS 匹配后可更新或清空
+        let (code, _, _) = http_call(
+            addr,
+            "PATCH",
+            "/api/scopes/1/boot/http-url",
+            Some(r#"{"httpUrl":null,"expected":"http://192.168.1.1:8081/bootx64.efi"}"#),
+        )
+        .await;
+        assert_eq!(code, 204);
+        let (code, _, body) = http_call(addr, "GET", "/api/scopes/1/boot/http-url", None).await;
+        assert_eq!(code, 200);
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["httpUrl"].is_null());
+
+        // 4. 所有未匹配的 /api/* 统一返回 JSON 404，绝不落入 SPA fallback 返回 200 text/html
+        for (method, path) in [
+            ("GET", "/api"),
+            ("GET", "/api/nonexistent"),
+            ("GET", "/api/scopes/1/unknown"),
+            ("GET", "/api/v1/unknown"),
+            ("POST", "/api/unknown"),
+        ] {
+            let (code, headers, body) = http_call(addr, method, path, None).await;
+            assert_eq!(code, 404, "{method} {path} 应返回 404");
+            let ct = headers
+                .get("content-type")
+                .map(String::as_str)
+                .unwrap_or("");
+            assert!(
+                ct.starts_with("application/json"),
+                "{method} {path} Content-Type 应为 JSON，实际 {ct}"
+            );
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"].is_string(),
+                "{method} {path} 应返回 JSON 错误体"
+            );
+        }
+
+        server.abort();
     }
 }

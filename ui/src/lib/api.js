@@ -49,6 +49,8 @@ export const patchScope = (id, body) =>
 
 export const deleteScope = (id) => json(`/api/scopes/${id}`, { method: 'DELETE' })
 
+export const getReservations = (id) => json(`/api/scopes/${id}/reservations`)
+
 export const addReservation = (id, body) =>
   json(`/api/scopes/${id}/reservations`, { method: 'POST', body: JSON.stringify(body) })
 
