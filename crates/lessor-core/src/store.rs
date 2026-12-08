@@ -525,6 +525,7 @@ mod tests {
             client: client(1),
             ip: ip(12),
             hostname: None,
+            boot: None,
         }];
         let mut t = MemoryStore::new();
         t.insert(bound(ip(10), &client(1), 9999));
@@ -540,6 +541,7 @@ mod tests {
             client: client(1),
             ip: ip(10),
             hostname: None,
+            boot: None,
         }];
         let a = alloc(&s, &mut MemoryStore::new(), &client(2), None, 0).unwrap();
         assert_eq!(a.ip, ip(11), "保留给别人的地址要跳过");

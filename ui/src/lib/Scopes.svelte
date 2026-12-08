@@ -19,7 +19,14 @@
     poolEnd: '',
     router: '',
     leaseSecs: '',
+    bootPolicy: 'all',
   })
+
+  const BOOT_POLICY_LABEL = {
+    all: 'PXE + HTTP Boot',
+    httpOnly: '仅 HTTP Boot（忽略 PXE）',
+    suppressPxeBoot: 'PXE 仅发 IP（仅 HTTP 引导）',
+  }
 
   const LINK_LABEL = { up: '已连接', down: '未插线' }
 
@@ -76,6 +83,7 @@
       poolEnd: s.poolEnd ?? '',
       router: s.router ?? '',
       leaseSecs: String(s.leaseSecs ?? ''),
+      bootPolicy: s.bootPolicy ?? 'all',
     }
     if (!s.viaRelay) void loadLocalAddrs()
   }
@@ -138,6 +146,7 @@
       // 显式 null 是清空网关；后端用双层 Option 区分它与“不修改”。
       router: router || null,
       leaseSecs,
+      bootPolicy: draft.bootPolicy,
     }
     if (!s.viaRelay && draft.serverKey) {
       const [addr, prefixText] = draft.serverKey.split('/')
@@ -208,6 +217,10 @@
           <dd class="mono">{s.router ?? '—'}</dd>
           <dt>网络引导</dt>
           <dd class="mono boot" title={bootSummary(s.boot)}>{bootSummary(s.boot)}</dd>
+          {#if s.bootPolicy && s.bootPolicy !== 'all'}
+            <dt>引导策略</dt>
+            <dd>{BOOT_POLICY_LABEL[s.bootPolicy] ?? s.bootPolicy}</dd>
+          {/if}
         </dl>
 
         {#if !s.viaRelay && s.listenerPresent === false}
@@ -270,6 +283,14 @@
               <label>网关<input bind:value={draft.router} placeholder="可留空" spellcheck="false" /></label>
               <label>租期（秒）<input bind:value={draft.leaseSecs} inputmode="numeric" spellcheck="false" /></label>
             </div>
+            <label>
+              引导策略
+              <select bind:value={draft.bootPolicy}>
+                <option value="all">全部客户端（PXE + HTTP Boot）</option>
+                <option value="httpOnly">仅 HTTP Boot（忽略 PXEClient，加速多网口进入 HTTP Boot）</option>
+                <option value="suppressPxeBoot">PXE 仅发 IP（PXE 不下发引导选项）</option>
+              </select>
+            </label>
             {#if s.viaRelay}
               <p class="hint">Relay 网段、前缀和服务方式不可原地修改；它们决定 giaddr 匹配规则，需新建作用域后再停用旧作用域。</p>
             {:else}

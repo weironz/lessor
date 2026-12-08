@@ -37,6 +37,57 @@ fn is_default_reservation_identifiers(ids: &[ReservationIdentifier]) -> bool {
     ids == default_reservation_identifiers()
 }
 
+/// 静态保留条目的单机网络引导覆盖配置。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReservationBoot {
+    /// 显式禁用该保留客户端的网络引导选项下发（不发 Option 60/66/67/siaddr/file）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub server_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub filename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub next_server: Option<Ipv4Addr>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub http_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub ipxe_url: Option<String>,
+}
+
+impl ReservationBoot {
+    pub fn is_empty(&self) -> bool {
+        !self.disabled
+            && self.server_name.is_none()
+            && self.filename.is_none()
+            && self.next_server.is_none()
+            && self.http_url.is_none()
+            && self.ipxe_url.is_none()
+    }
+
+    pub fn problems(&self) -> Vec<String> {
+        validate_boot_urls(self.http_url.as_deref(), self.ipxe_url.as_deref())
+    }
+
+    /// 结合作用域引导配置计算最终对该保留客户端生效的引导参数。
+    /// 返回 `None` 表示禁用或没有任何可下发项。
+    pub fn resolve(&self, scope_boot: Option<&BootConfig>) -> Option<BootConfig> {
+        if self.disabled {
+            return None;
+        }
+        let base = scope_boot.cloned().unwrap_or_default();
+        let merged = BootConfig {
+            server_name: self.server_name.clone().or(base.server_name),
+            filename: self.filename.clone().or(base.filename),
+            next_server: self.next_server.or(base.next_server),
+            http_url: self.http_url.clone().or(base.http_url),
+            ipxe_url: self.ipxe_url.clone().or(base.ipxe_url),
+        };
+        (!merged.is_empty()).then_some(merged)
+    }
+}
+
 /// 静态保留：把某个客户端固定绑到某个地址。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reservation {
@@ -44,6 +95,28 @@ pub struct Reservation {
     pub ip: Ipv4Addr,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub boot: Option<ReservationBoot>,
+}
+
+/// 作用域的网络引导策略：控制 PXEClient 与 HTTPClient 的应答与选项下发。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BootPolicy {
+    /// 默认：所有客户端正常应答并按客户端类型下发引导参数。
+    #[default]
+    All,
+    /// 仅 HTTP Boot：忽略（不分配、不应答）裸 `PXEClient` 固件请求，
+    /// 避免多网口服务器开机遍历 PXE 网口产生 offered 租约拖慢进入 HTTP Boot；
+    /// `HTTPClient`、`iPXE` 与普通客户端（OS / initramfs）正常应答。
+    HttpOnly,
+    /// 静默 PXE 引导：仍为 `PXEClient` 分配 IP，但不下发任何引导选项（60/66/67/siaddr/file），
+    /// 仅向 `HTTPClient` / `iPXE` 等下发引导参数。
+    SuppressPxeBoot,
+}
+
+fn is_default_boot_policy(policy: &BootPolicy) -> bool {
+    *policy == BootPolicy::All
 }
 
 /// 客户端自报的网络引导方式。
@@ -129,20 +202,7 @@ impl BootConfig {
     /// 会当 URL 解析然后什么也不做 —— 现象是"地址拿到了，机器不动"，
     /// 现场极难联想到是配置写错了。所以启动时就拦下来。
     pub fn problems(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for (field, value) in [
-            ("httpUrl", self.http_url.as_deref()),
-            ("ipxeUrl", self.ipxe_url.as_deref()),
-        ] {
-            if let Some(v) = value.filter(|v| !v.is_empty())
-                && !looks_like_url(v)
-            {
-                out.push(format!(
-                    "{field} 必须是 http:// 或 https:// 开头的完整 URL，收到 {v}"
-                ));
-            }
-        }
-        out
+        validate_boot_urls(self.http_url.as_deref(), self.ipxe_url.as_deref())
     }
 
     /// 不阻止启动、但值得说出来的配置风险。
@@ -164,6 +224,20 @@ impl BootConfig {
         }
         out
     }
+}
+
+fn validate_boot_urls(http_url: Option<&str>, ipxe_url: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (field, value) in [("httpUrl", http_url), ("ipxeUrl", ipxe_url)] {
+        if let Some(v) = value.filter(|v| !v.is_empty())
+            && !looks_like_url(v)
+        {
+            out.push(format!(
+                "{field} 必须是 http:// 或 https:// 开头的完整 URL，收到 {v}"
+            ));
+        }
+    }
+    out
 }
 
 fn looks_like_url(s: &str) -> bool {
@@ -256,6 +330,9 @@ pub struct Scope {
     pub decline_quarantine_secs: u32,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub boot: Option<BootConfig>,
+    /// 引导客户端策略（如 HTTP-only 模式下忽略 PXEClient，或仅抑制 PXE 引导选项）。
+    #[serde(default, skip_serializing_if = "is_default_boot_policy")]
+    pub boot_policy: BootPolicy,
     /// 额外的原始选项 `(code, value)`，用于本结构没有专门字段的场景
     #[serde(default)]
     pub extra_options: Vec<(u8, Vec<u8>)>,
@@ -282,6 +359,7 @@ impl Scope {
             offer_secs: 30,
             decline_quarantine_secs: 3600,
             boot: None,
+            boot_policy: BootPolicy::All,
             extra_options: Vec::new(),
         }
     }
@@ -302,9 +380,18 @@ impl Scope {
     /// 把 URL 格式错误塞进去不合适。配置加载和运行时改配置都走这里，
     /// 免得两条路径的校验再分叉。
     pub fn boot_problems(&self) -> Vec<String> {
-        self.boot
+        let mut out = self
+            .boot
             .as_ref()
-            .map_or_else(Vec::new, BootConfig::problems)
+            .map_or_else(Vec::new, BootConfig::problems);
+        for r in &self.reservations {
+            if let Some(rb) = &r.boot {
+                for p in rb.problems() {
+                    out.push(format!("保留 {}：{p}", r.client));
+                }
+            }
+        }
+        out
     }
 
     /// 启动/改配置时值得告警但不拦下来的引导配置风险。
@@ -586,11 +673,13 @@ mod tests {
                 client: ClientId::Mac(MacAddr([1; 6])),
                 ip: ip(192, 168, 88, 50),
                 hostname: None,
+                boot: None,
             },
             Reservation {
                 client: ClientId::Mac(MacAddr([2; 6])),
                 ip: ip(192, 168, 88, 50),
                 hostname: None,
+                boot: None,
             },
         ];
         assert!(
@@ -653,6 +742,7 @@ mod tests {
             client: ClientId::Mac(MacAddr([1; 6])),
             ip: ip(192, 168, 88, 50),
             hostname: None,
+            boot: None,
         }];
         assert_eq!(s.validate(), vec![], "只做静态保留、不设池是合法配置");
     }
@@ -675,6 +765,7 @@ mod tests {
             client: ClientId::Mac(mac),
             ip: ip(192, 168, 88, 50),
             hostname: Some("hgx-01".into()),
+            boot: None,
         });
 
         // 1. 默认配置 ["client-id", "hw-address"]：opt61 未命中时回退按 MAC 匹配
@@ -689,6 +780,7 @@ mod tests {
             client: opt61.clone(),
             ip: ip(192, 168, 88, 60),
             hostname: None,
+            boot: None,
         });
         assert_eq!(
             s.reservation_for(&opt61, Some(mac)).map(|r| r.ip),

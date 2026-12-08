@@ -437,6 +437,7 @@ fn reservation_is_honoured_end_to_end() {
         client: ClientId::Mac(MacAddr(mac(7))),
         ip: ip(12),
         hostname: Some("bmc-07".into()),
+        boot: None,
     }];
     let c = ServerConfig::new(vec![s]);
     let mut t = MemoryStore::new();
@@ -1172,6 +1173,7 @@ fn uefi_to_ubuntu_duid_transition_hits_mac_reservation_and_takes_over_smoothly()
         client: ClientId::Mac(MacAddr(mac(7))),
         ip: res_ip,
         hostname: Some("b200-01".into()),
+        boot: None,
     });
     let c = ServerConfig::new(vec![s]);
     let mut t = MemoryStore::new();
@@ -1253,6 +1255,7 @@ fn reservation_takeover_reclaims_prior_dynamic_lease_of_same_mac() {
         client: ClientId::Mac(MacAddr(mac(7))),
         ip: ip(12),
         hostname: None,
+        boot: None,
     });
     let c = ServerConfig::new(vec![s]);
     let duid = vec![0xff, 1, 2, 3, 4, 5];
@@ -1292,6 +1295,7 @@ fn different_mac_cannot_take_over_another_macs_active_reservation_lease() {
         client: ClientId::Mac(MacAddr(mac(7))),
         ip: ip(12),
         hostname: None,
+        boot: None,
     });
     let c = ServerConfig::new(vec![s]);
     let mut t = MemoryStore::new();
@@ -1324,6 +1328,7 @@ fn disabling_hw_address_fallback_keeps_opt61_isolated() {
         client: ClientId::Mac(MacAddr(mac(7))),
         ip: ip(12),
         hostname: None,
+        boot: None,
     });
     let c = ServerConfig::new(vec![s]);
     let mut t = MemoryStore::new();
@@ -1338,4 +1343,128 @@ fn disabling_hw_address_fallback_keeps_opt61_isolated() {
         ip(10),
         "禁用 hw-address 回退时不应命中 MAC 保留"
     );
+}
+
+#[test]
+fn http_only_boot_policy_ignores_pxe_without_polluting_leases_and_serves_http_boot() {
+    let mut s = boot_scope_with(Some("http://10.0.0.1/ubuntu.efi"), None);
+    s.boot_policy = lessor_core::BootPolicy::HttpOnly;
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    // 多网口服务器先尝试 PXEClient:Arch:00007，必须直接忽略且不能留下 offered 租约
+    let pxe = pxe_req(MessageType::Discover, 1);
+    assert_eq!(
+        handle(&c, &mut t, &pxe, ctx(10)).drop_reason(),
+        Some(DropReason::BootClientBlocked)
+    );
+    assert!(
+        t.is_empty(),
+        "HttpOnly 下不得为 PXEClient 创建 offered 租约"
+    );
+
+    // HTTPClient:Arch:00016 正常获取地址与 HTTP Boot 选项
+    let http_disc = http_boot_req(MessageType::Discover, 2);
+    let offer_out = handle(&c, &mut t, &http_disc, ctx(11));
+    let offer = offer_out.reply().unwrap();
+    assert_eq!(
+        bootfile_of(offer).as_deref(),
+        Some("http://10.0.0.1/ubuntu.efi")
+    );
+    assert_eq!(
+        offer.msg.opts().get(OptionCode::ClassIdentifier),
+        Some(&DhcpOption::ClassIdentifier(b"HTTPClient".to_vec()))
+    );
+
+    // 已经拉起来的 iPXE（带 option 77）与普通 OS 客户端（无 option 60）均不被误拦
+    let ipxe_disc = ipxe_req(MessageType::Discover, 3, b"iPXE");
+    assert!(handle(&c, &mut t, &ipxe_disc, ctx(12)).reply().is_some());
+    let plain_disc = req(MessageType::Discover, 4);
+    assert!(handle(&c, &mut t, &plain_disc, ctx(13)).reply().is_some());
+}
+
+#[test]
+fn suppress_pxe_boot_policy_gives_ip_to_pxe_without_boot_options() {
+    let mut s = boot_scope_with(Some("http://10.0.0.1/ubuntu.efi"), None);
+    s.extra_options.push((43, PXE_DISCOVERY_CONTROL.to_vec()));
+    s.boot_policy = lessor_core::BootPolicy::SuppressPxeBoot;
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    let out = handle(&c, &mut t, &pxe_req(MessageType::Discover, 1), ctx(10));
+    let r = out.reply().unwrap();
+    assert_eq!(bootfile_of(r), None);
+    assert_eq!(r.msg.opts().get(OptionCode::ClassIdentifier), None);
+    assert!(r.msg.siaddr().is_unspecified());
+
+    let http_out = handle(
+        &c,
+        &mut t,
+        &http_boot_req(MessageType::Discover, 2),
+        ctx(11),
+    );
+    let http_r = http_out.reply().unwrap();
+    assert_eq!(
+        bootfile_of(http_r).as_deref(),
+        Some("http://10.0.0.1/ubuntu.efi")
+    );
+    assert_eq!(
+        http_r.msg.opts().get(OptionCode::ClassIdentifier),
+        Some(&DhcpOption::ClassIdentifier(b"HTTPClient".to_vec()))
+    );
+}
+
+#[test]
+fn reservation_boot_override_can_replace_http_url_or_disable_boot_for_mac() {
+    let mut s = boot_scope_with(Some("http://10.0.0.1/default.efi"), None);
+    // 机器 7 覆写专用 httpUrl
+    s.reservations.push(Reservation {
+        client: ClientId::Mac(MacAddr(mac(7))),
+        ip: ip(11),
+        hostname: Some("custom-host".into()),
+        boot: Some(lessor_core::ReservationBoot {
+            http_url: Some("http://10.0.0.1/custom-node7.efi".into()),
+            ..Default::default()
+        }),
+    });
+    // 机器 8 已落盘，显式禁用网启选项下发
+    s.reservations.push(Reservation {
+        client: ClientId::Mac(MacAddr(mac(8))),
+        ip: ip(12),
+        hostname: Some("installed-host".into()),
+        boot: Some(lessor_core::ReservationBoot {
+            disabled: true,
+            ..Default::default()
+        }),
+    });
+
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    // 1. 机器 7 通过 DUID（MAC 回退命中）也拿到覆写的 httpUrl
+    let duid7 = vec![0xff, 7, 7, 7];
+    let mut d7 = http_boot_req(MessageType::Discover, 7);
+    d7.opts_mut().insert(DhcpOption::ClientIdentifier(duid7));
+    let r7_out = handle(&c, &mut t, &d7, ctx(10));
+    let r7 = r7_out.reply().unwrap();
+    assert_eq!(r7.msg.yiaddr(), ip(11));
+    assert_eq!(
+        bootfile_of(r7).as_deref(),
+        Some("http://10.0.0.1/custom-node7.efi")
+    );
+    assert_eq!(
+        r7.msg.opts().get(OptionCode::ClassIdentifier),
+        Some(&DhcpOption::ClassIdentifier(b"HTTPClient".to_vec()))
+    );
+
+    // 2. 机器 8 拿到保留 IP .12，但任何网启选项均不下发
+    let d8 = http_boot_req(MessageType::Discover, 8);
+    let r8_out = handle(&c, &mut t, &d8, ctx(11));
+    let r8 = r8_out.reply().unwrap();
+    assert_eq!(r8.msg.yiaddr(), ip(12));
+    assert_eq!(bootfile_of(r8), None);
+    assert_eq!(r8.msg.opts().get(OptionCode::ClassIdentifier), None);
+    assert_eq!(r8.msg.opts().get(OptionCode::TFTPServerName), None);
+    assert!(r8.msg.siaddr().is_unspecified());
+    assert!(r8.msg.fname_str().is_none());
 }

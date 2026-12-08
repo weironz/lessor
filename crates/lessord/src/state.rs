@@ -109,6 +109,9 @@ pub fn drop_reason_text(r: DropReason) -> &'static str {
         DropReason::DeclineWithoutAddress => "DECLINE 缺少 option 50",
         DropReason::ReleaseWithoutAddress => "RELEASE 缺少 ciaddr",
         DropReason::ReleaseNotOwned => "RELEASE 的地址不属于该客户端",
+        DropReason::BootClientBlocked => {
+            "引导策略忽略当前引导客户端（如 HTTP-only 模式下的 PXEClient）"
+        }
     }
 }
 
@@ -490,6 +493,15 @@ pub struct ScopePatch {
     pub reservation_identifiers: Option<Vec<lessor_core::ReservationIdentifier>>,
     /// 网络引导参数。`Some(None)` 是显式清空。
     pub boot: Option<Option<lessor_core::BootConfig>>,
+    pub boot_policy: Option<lessor_core::BootPolicy>,
+}
+
+/// 静态保留条目局部更新参数。
+#[derive(Debug, Default)]
+pub struct ReservationPatch {
+    pub ip: Option<Ipv4Addr>,
+    pub hostname: Option<Option<String>>,
+    pub boot: Option<Option<lessor_core::ReservationBoot>>,
 }
 
 /// 作用域的运行时快照，给界面用。
@@ -526,6 +538,7 @@ pub struct ScopeStatus {
     /// 改一个 URL 就得把整块重填一遍。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub boot: Option<lessor_core::BootConfig>,
+    pub boot_policy: lessor_core::BootPolicy,
 }
 
 impl AppState {
@@ -1234,6 +1247,7 @@ impl AppState {
                     listener_present,
                     via_relay: s.via_relay,
                     boot: s.boot.clone(),
+                    boot_policy: s.boot_policy,
                 }
             })
             .collect()
@@ -1691,6 +1705,9 @@ impl AppState {
         if let Some(boot) = patch.boot {
             next.boot = boot.filter(|b| !b.is_empty());
         }
+        if let Some(policy) = patch.boot_policy {
+            next.boot_policy = policy;
+        }
 
         problems.extend(next.validate().iter().map(ToString::to_string));
         problems.extend(next.boot_problems());
@@ -1772,8 +1789,9 @@ impl AppState {
     pub async fn add_reservation(
         &self,
         id: ScopeId,
-        r: lessor_core::scope::Reservation,
+        mut r: lessor_core::scope::Reservation,
     ) -> Result<(), ConfigChangeError> {
+        r.boot = r.boot.filter(|b| !b.is_empty());
         let mut g = self.inner.write().await;
         let held = g
             .store
@@ -1804,12 +1822,72 @@ impl AppState {
         scope.reservations.retain(|x| x.client != r.client);
         scope.reservations.push(r);
 
-        let problems: Vec<String> = scope.validate().iter().map(ToString::to_string).collect();
+        let mut problems: Vec<String> = scope.validate().iter().map(ToString::to_string).collect();
+        problems.extend(scope.boot_problems());
         if !problems.is_empty() {
             return Err(ConfigChangeError::Invalid(problems));
         }
         self.commit_config(&mut g, next)?;
 
+        drop(g);
+
+        self.emit(Event::ScopesChanged);
+        Ok(())
+    }
+
+    /// 局部修改已有静态保留（例如装机完成后单独关闭或覆写该 MAC 的网启选项）。
+    pub async fn patch_reservation(
+        &self,
+        id: ScopeId,
+        client: &lessor_core::ClientId,
+        patch: ReservationPatch,
+    ) -> Result<(), ConfigChangeError> {
+        let mut g = self.inner.write().await;
+        if let Some(new_ip) = patch.ip {
+            let held = g.store.try_get_by_ip(id, new_ip).map_err(|_| {
+                ConfigChangeError::Invalid(vec!["租约库不可读，请稍后重试".to_owned()])
+            })?;
+            let at = now();
+            if let Some(lease) = held {
+                let same_mac = match (client, lease.hardware_mac()) {
+                    (lessor_core::ClientId::Mac(m), Some(hw)) => *m == hw,
+                    _ => false,
+                };
+                if !lease.is_expired(at)
+                    && (lease.state == lessor_core::LeaseState::Declined
+                        || (lease.is_active(at) && &lease.client != client && !same_mac))
+                {
+                    return Err(ConfigChangeError::Invalid(vec![format!(
+                        "{new_ip} 已被占用或正在冲突隔离，请等待释放或到期后再设置保留"
+                    )]));
+                }
+            }
+        }
+
+        let mut next = g.config();
+        let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
+            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
+        };
+        let Some(res) = scope.reservations.iter_mut().find(|x| &x.client == client) else {
+            return Err(ConfigChangeError::NotFound("没有这条保留".into()));
+        };
+
+        if let Some(new_ip) = patch.ip {
+            res.ip = new_ip;
+        }
+        if let Some(hostname) = patch.hostname {
+            res.hostname = hostname.filter(|h| !h.is_empty());
+        }
+        if let Some(boot) = patch.boot {
+            res.boot = boot.filter(|b| !b.is_empty());
+        }
+
+        let mut problems: Vec<String> = scope.validate().iter().map(ToString::to_string).collect();
+        problems.extend(scope.boot_problems());
+        if !problems.is_empty() {
+            return Err(ConfigChangeError::Invalid(problems));
+        }
+        self.commit_config(&mut g, next)?;
         drop(g);
 
         self.emit(Event::ScopesChanged);
@@ -2164,6 +2242,7 @@ mod tests {
             client: lessor_core::ClientId::Mac(lessor_core::MacAddr([1, 2, 3, 4, 5, 6])),
             ip: Ipv4Addr::new(10, 2, 10, 50),
             hostname: None,
+            boot: None,
         });
         scope.boot = Some(lessor_core::BootConfig {
             next_server: Some(old_ip),
@@ -2278,6 +2357,7 @@ mod tests {
                     client: lessor_core::ClientId::Mac(lessor_core::MacAddr(mac)),
                     ip: Ipv4Addr::new(10, 2, 10, 10),
                     hostname: Some("node-10".into()),
+                    boot: None,
                 },
             )
             .await

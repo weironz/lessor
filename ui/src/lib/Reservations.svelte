@@ -1,8 +1,6 @@
 <script>
-  // 静态保留：把某个客户端钉死到固定地址。
-  // 现场用它把 BMC 钉到规划地址 —— 比登进 BMC 网页改静态更快，
-  // 而且重装、换网卡之外的重启都不会漂。
-  import { addReservation, deleteReservation, getReservations } from './api.js'
+  // 静态保留：把某个客户端钉死到固定地址，并支持单机级网络引导覆盖。
+  import { addReservation, deleteReservation, getReservations, patchReservation } from './api.js'
 
   let { scope, onchange } = $props()
 
@@ -11,6 +9,8 @@
   let client = $state('')
   let ip = $state('')
   let hostname = $state('')
+  let bootMode = $state('inherit')
+  let bootHttpUrl = $state('')
   let busy = $state(false)
   let err = $state(null)
 
@@ -36,10 +36,37 @@
     busy = true
     err = null
     try {
-      await addReservation(scope.id, { client: client.trim(), ip: ip.trim(), hostname: hostname.trim() })
+      const body = {
+        client: client.trim(),
+        ip: ip.trim(),
+        hostname: hostname.trim(),
+      }
+      if (bootMode === 'disabled') {
+        body.boot = { disabled: true }
+      } else if (bootMode === 'httpUrl' && bootHttpUrl.trim()) {
+        body.boot = { httpUrl: bootHttpUrl.trim() }
+      }
+      await addReservation(scope.id, body)
       client = ''
       ip = ''
       hostname = ''
+      bootMode = 'inherit'
+      bootHttpUrl = ''
+      await refreshList()
+      onchange?.()
+    } catch (e2) {
+      err = e2.message
+    } finally {
+      busy = false
+    }
+  }
+
+  async function toggleBoot(item) {
+    busy = true
+    err = null
+    try {
+      const nextBoot = item.boot?.disabled ? null : { disabled: true }
+      await patchReservation(scope.id, item.client, { boot: nextBoot })
       await refreshList()
       onchange?.()
     } catch (e2) {
@@ -76,13 +103,29 @@
         <li>
           <span class="mono">{item.client}</span>
           <span class="mono">{item.ip}</span>
-          <span class="host">{item.hostname ?? '—'}</span>
-          <button
-            type="button"
-            class="ghost small"
-            disabled={busy}
-            onclick={() => remove(item.client)}
-          >删除</button>
+          <span class="host" title={item.boot?.httpUrl ?? ''}>
+            {item.hostname ?? '—'}
+            {#if item.boot?.disabled}
+              <span class="tag warn">禁网启</span>
+            {:else if item.boot?.httpUrl}
+              <span class="tag">自定义URL</span>
+            {/if}
+          </span>
+          <div class="item-acts">
+            <button
+              type="button"
+              class="ghost small"
+              disabled={busy}
+              onclick={() => toggleBoot(item)}
+              title={item.boot?.disabled ? '恢复继承作用域网启配置' : '显式禁用该 MAC 网启选项下发'}
+            >{item.boot?.disabled ? '恢复网启' : '禁网启'}</button>
+            <button
+              type="button"
+              class="ghost small"
+              disabled={busy}
+              onclick={() => remove(item.client)}
+            >删除</button>
+          </div>
         </li>
       {/each}
     </ul>
@@ -94,6 +137,14 @@
       <input bind:value={ip} spellcheck="false" placeholder="固定地址" aria-label="固定地址" />
       <input bind:value={hostname} spellcheck="false" placeholder="主机名（选填）" aria-label="主机名" />
     </div>
+    <select bind:value={bootMode} aria-label="单机网启覆盖">
+      <option value="inherit">单机网启：跟随作用域</option>
+      <option value="disabled">单机网启：显式禁用（装完落盘后本地启动）</option>
+      <option value="httpUrl">单机网启：覆写 httpUrl</option>
+    </select>
+    {#if bootMode === 'httpUrl'}
+      <input bind:value={bootHttpUrl} spellcheck="false" placeholder="http://.../custom-boot.efi" aria-label="自定义 httpUrl" />
+    {/if}
     {#if err}<p class="err">{err}</p>{/if}
     <div class="row">
       <button type="submit" disabled={busy || !client.trim() || !ip.trim()}>添加</button>
@@ -124,7 +175,7 @@
   }
   .list li {
     display: grid;
-    grid-template-columns: minmax(0, 1.4fr) auto minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1.3fr) auto minmax(0, 1fr) auto;
     align-items: center;
     gap: 8px;
     padding: 5px 8px;
@@ -144,7 +195,25 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  input {
+  .item-acts {
+    display: flex;
+    gap: 4px;
+  }
+  .tag {
+    display: inline-block;
+    margin-left: 4px;
+    padding: 0 5px;
+    border-radius: 3px;
+    font-size: 10.5px;
+    background: var(--panel-2);
+    color: var(--ink);
+  }
+  .tag.warn {
+    background: var(--warn-bg);
+    color: #8a5a00;
+  }
+  input,
+  select {
     width: 100%;
     padding: 6px 9px;
     margin-bottom: 8px;

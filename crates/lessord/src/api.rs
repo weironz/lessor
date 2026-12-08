@@ -53,7 +53,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/scopes/{id}/reservations/{client}",
-            delete(delete_reservation),
+            patch(patch_reservation).delete(delete_reservation),
         )
         .route(
             "/api/scopes/{id}/boot/http-url",
@@ -183,6 +183,8 @@ struct NewScope {
     #[serde(default)]
     boot: Option<lessor_core::BootConfig>,
     #[serde(default)]
+    boot_policy: Option<lessor_core::BootPolicy>,
+    #[serde(default)]
     reservation_identifiers: Option<Vec<lessor_core::ReservationIdentifier>>,
 }
 
@@ -231,6 +233,9 @@ async fn post_scope(State(state): State<AppState>, Json(req): Json<NewScope>) ->
     scope.dns = req.dns;
     scope.via_relay = req.via_relay;
     scope.boot = req.boot.filter(|b| !b.is_empty());
+    if let Some(policy) = req.boot_policy {
+        scope.boot_policy = policy;
+    }
     if let Some(ids) = req.reservation_identifiers {
         scope.reservation_identifiers = ids;
     }
@@ -265,6 +270,7 @@ struct ScopePatchReq {
     /// 网络引导参数。显式传 null 可以整块清掉。
     #[serde(default, deserialize_with = "double_option")]
     boot: Option<Option<lessor_core::BootConfig>>,
+    boot_policy: Option<lessor_core::BootPolicy>,
 }
 
 /// 区分"字段没出现"和"字段显式为 null" —— 前者是不改，后者是清空。
@@ -301,6 +307,7 @@ async fn patch_scope(
         lease_secs: req.lease_secs,
         reservation_identifiers: req.reservation_identifiers,
         boot: req.boot,
+        boot_policy: req.boot_policy,
     };
     match state.patch_scope(ScopeId(id), patch).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -385,6 +392,8 @@ struct ReservationItem {
     client: String,
     ip: Ipv4Addr,
     hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot: Option<lessor_core::ReservationBoot>,
 }
 
 async fn get_reservations(State(state): State<AppState>, Path(id): Path<u32>) -> Response {
@@ -397,6 +406,7 @@ async fn get_reservations(State(state): State<AppState>, Path(id): Path<u32>) ->
                     client: r.client.to_string(),
                     ip: r.ip,
                     hostname: r.hostname,
+                    boot: r.boot,
                 })
                 .collect();
             Json(items).into_response()
@@ -412,6 +422,18 @@ struct NewReservation {
     client: String,
     ip: Ipv4Addr,
     hostname: Option<String>,
+    #[serde(default)]
+    boot: Option<lessor_core::ReservationBoot>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReservationPatchReq {
+    ip: Option<Ipv4Addr>,
+    #[serde(default, deserialize_with = "double_option")]
+    hostname: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    boot: Option<Option<lessor_core::ReservationBoot>>,
 }
 
 /// 解析界面传来的客户端标识。裸 MAC 是常态，option 61 形式留给
@@ -441,9 +463,29 @@ async fn post_reservation(
         client,
         ip: req.ip,
         hostname: req.hostname.filter(|h| !h.is_empty()),
+        boot: req.boot,
     };
     match state.add_reservation(ScopeId(id), r).await {
         Ok(()) => StatusCode::CREATED.into_response(),
+        Err(error) => config_change_error(error),
+    }
+}
+
+async fn patch_reservation(
+    State(state): State<AppState>,
+    Path((id, client)): Path<(u32, String)>,
+    Json(req): Json<ReservationPatchReq>,
+) -> Response {
+    let Some(client) = parse_client(&client) else {
+        return bad_request("客户端标识不合法");
+    };
+    let patch = crate::state::ReservationPatch {
+        ip: req.ip,
+        hostname: req.hostname,
+        boot: req.boot,
+    };
+    match state.patch_reservation(ScopeId(id), &client, patch).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => config_change_error(error),
     }
 }
@@ -1195,6 +1237,7 @@ mod tests {
             client: parse_client(original).unwrap(),
             ip: Ipv4Addr::new(192, 0, 2, 10),
             hostname: None,
+            boot: None,
         });
         let state = AppState::new(Config {
             listeners: vec![listener],
@@ -1231,6 +1274,7 @@ mod tests {
                 lease_secs: None,
                 reservation_identifiers: None,
                 boot: None,
+                boot_policy: None,
             })
         };
         let responses = [
@@ -1248,6 +1292,7 @@ mod tests {
                     lease_secs: None,
                     via_relay: true,
                     boot: None,
+                    boot_policy: None,
                     reservation_identifiers: None,
                 }),
             )
@@ -1261,6 +1306,7 @@ mod tests {
                     client: second.into(),
                     ip: Ipv4Addr::new(192, 0, 2, 11),
                     hostname: None,
+                    boot: None,
                 }),
             )
             .await,
@@ -1407,6 +1453,7 @@ mod tests {
             client: parse_client("ac:1f:6b:8e:00:01").unwrap(),
             ip: Ipv4Addr::new(192, 168, 1, 50),
             hostname: Some("node-01".into()),
+            boot: None,
         });
         let state = AppState::new(crate::config::Config {
             listeners: Vec::new(),
@@ -1535,6 +1582,79 @@ mod tests {
                 "{method} {path} 应返回 JSON 错误体"
             );
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scope_boot_policy_and_reservation_boot_override_roundtrip_via_api() {
+        let mut scope = lessor_core::Scope::new(1, "hgx", Ipv4Addr::new(10, 8, 0, 0), 24);
+        scope.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 8, 0, 10), Ipv4Addr::new(10, 8, 0, 50))
+                .unwrap(),
+        );
+        let state = AppState::new(crate::config::Config {
+            listeners: Vec::new(),
+            scopes: vec![scope],
+            discovery: Default::default(),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        // 1. 切换作用域引导策略为 httpOnly
+        let (code, _, _) = http_call(
+            addr,
+            "PATCH",
+            "/api/scopes/1",
+            Some(r#"{"bootPolicy":"httpOnly"}"#),
+        )
+        .await;
+        assert_eq!(code, 204);
+        let (code, _, body) = http_call(addr, "GET", "/api/scopes/1", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["bootPolicy"],
+            "httpOnly"
+        );
+
+        // 2. 新增带单机 boot 覆盖的静态保留
+        let (code, _, _) = http_call(
+            addr,
+            "POST",
+            "/api/scopes/1/reservations",
+            Some(r#"{"client":"ac:1f:6b:00:00:08","ip":"10.8.0.88","hostname":"b200-08","boot":{"httpUrl":"http://10.8.0.1:8081/node8.efi"}}"#),
+        )
+        .await;
+        assert_eq!(code, 201);
+
+        // 3. PATCH 修改为显式禁用网启
+        let (code, _, _) = http_call(
+            addr,
+            "PATCH",
+            "/api/scopes/1/reservations/ac:1f:6b:00:00:08",
+            Some(r#"{"boot":{"disabled":true}}"#),
+        )
+        .await;
+        assert_eq!(code, 204);
+
+        let (code, _, body) = http_call(addr, "GET", "/api/scopes/1/reservations", None).await;
+        assert_eq!(code, 200);
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(list[0]["boot"]["disabled"], true);
+
+        // 4. 非法 URL 被拒绝
+        let (code, _, _) = http_call(
+            addr,
+            "PATCH",
+            "/api/scopes/1/reservations/ac:1f:6b:00:00:08",
+            Some(r#"{"boot":{"httpUrl":"ftp://invalid"}}"#),
+        )
+        .await;
+        assert_eq!(code, 400);
 
         server.abort();
     }

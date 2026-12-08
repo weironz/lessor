@@ -113,6 +113,7 @@ fn reservation_respects_the_prior_owners_ack() {
             client: ClientId::Mac(mac(2)),
             ip: ip(10),
             hostname: None,
+            boot: None,
         });
         let before = store.all();
         let discover = packet(MessageType::Discover, 2, None);
@@ -250,6 +251,7 @@ fn expired_unused_offer_does_not_hide_the_clients_original_binding() {
             client: ClientId::Mac(mac(1)),
             ip: ip(11),
             hostname: None,
+            boot: None,
         });
         let discover = packet(MessageType::Discover, 1, None);
         assert_eq!(
@@ -285,6 +287,7 @@ fn sqlite_write_error_drops_discover_and_request_for_dynamic_and_reserved_ips() 
                 client: ClientId::Mac(mac(1)),
                 ip: ip(10),
                 hostname: None,
+                boot: None,
             });
         }
         for msg in [
@@ -331,6 +334,7 @@ async fn adding_a_conflicting_reservation_preserves_the_config_and_lease() {
             client: ClientId::Mac(mac(2)),
             ip: ip(10),
             hostname: None,
+            boot: None,
         };
         assert!(state.add_reservation(SCOPE, reservation).await.is_err());
         assert_eq!(state.leases().await, before);
@@ -358,6 +362,7 @@ fn both_backends_support_mac_reservation_fallback_and_same_mac_takeover() {
             client: ClientId::Mac(hw),
             ip: res_ip,
             hostname: Some("b200".into()),
+            boot: None,
         });
         let duid = vec![0xff, 0x01, 0x02, 0x03, 0x04];
         let mut disc = packet(MessageType::Discover, 1, None);

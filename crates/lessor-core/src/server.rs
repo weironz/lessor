@@ -10,7 +10,7 @@ use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode, OptionCode};
 
 use crate::addr::{ClientId, MacAddr};
 use crate::lease::{Lease, LeaseState, UnixTime};
-use crate::scope::{BootClient, Scope, ScopeId};
+use crate::scope::{BootClient, BootConfig, BootPolicy, Reservation, Scope, ScopeId};
 use crate::store::{AddressRequest, AllocSource, LeaseStore, allocate};
 
 /// 应答该发到哪里。RFC 2131 §4.1 规定了这套优先级。
@@ -64,6 +64,8 @@ pub enum DropReason {
     ReleaseWithoutAddress,
     /// RELEASE 的地址不属于该客户端 —— 可能是伪造报文
     ReleaseNotOwned,
+    /// 作用域引导策略拒绝该客户端类型（如 HTTP-only 模式下忽略 PXEClient）
+    BootClientBlocked,
 }
 
 /// 一次处理的结果。
@@ -300,8 +302,14 @@ pub fn boot_client_of(req: &Message) -> BootClient {
     }
 }
 
-/// 按作用域配置填入网络参数。
-fn apply_scope_options(msg: &mut Message, req: &Message, scope: &Scope, lease_secs: u32) {
+/// 按作用域与保留覆盖配置填入网络参数。
+fn apply_scope_options(
+    msg: &mut Message,
+    req: &Message,
+    scope: &Scope,
+    reservation: Option<&Reservation>,
+    lease_secs: u32,
+) {
     let opts = msg.opts_mut();
     opts.insert(DhcpOption::AddressLeaseTime(lease_secs));
     // T1/T2 —— 不发的话客户端会自己按 0.5/0.875 推算，显式给出更可控
@@ -319,9 +327,19 @@ fn apply_scope_options(msg: &mut Message, req: &Message, scope: &Scope, lease_se
         opts.insert(DhcpOption::DomainName(d.clone()));
     }
 
-    if let Some(boot) = &scope.boot {
-        let client = boot_client_of(req);
+    let client = boot_client_of(req);
+    let suppress_pxe =
+        scope.boot_policy == BootPolicy::SuppressPxeBoot && client == BootClient::Pxe;
+    let effective_boot: Option<BootConfig> = if suppress_pxe {
+        None
+    } else {
+        match reservation.and_then(|r| r.boot.as_ref()) {
+            Some(override_boot) => override_boot.resolve(scope.boot.as_ref()),
+            None => scope.boot.clone(),
+        }
+    };
 
+    if let Some(boot) = &effective_boot {
         if let Some(f) = boot.file_for(client) {
             msg.opts_mut()
                 .insert(DhcpOption::BootfileName(f.as_bytes().to_vec()));
@@ -409,12 +427,22 @@ pub fn handle<S: LeaseStore + ?Sized>(
         Err(why) => return Outcome::Drop(why),
     };
 
+    if scope.boot_policy == BootPolicy::HttpOnly
+        && boot_client_of(req) == BootClient::Pxe
+        && matches!(
+            kind,
+            MessageType::Discover | MessageType::Request | MessageType::Inform
+        )
+    {
+        return Outcome::Drop(DropReason::BootClientBlocked);
+    }
+
     match kind {
         MessageType::Discover => on_discover(scope, store, req, &client, ctx),
         MessageType::Request => on_request(scope, store, req, &client, ctx),
         MessageType::Decline => on_decline(scope, store, req, &client, ctx),
         MessageType::Release => on_release(scope, store, req, &client),
-        MessageType::Inform => on_inform(scope, req, ctx),
+        MessageType::Inform => on_inform(scope, req, &client, ctx),
         _ => Outcome::Drop(DropReason::UnsupportedType),
     }
 }
@@ -461,7 +489,8 @@ fn on_discover<S: LeaseStore + ?Sized>(
 
     let mut msg = base_reply(req, MessageType::Offer, ctx.server_ip);
     msg.set_yiaddr(alloc.ip);
-    apply_scope_options(&mut msg, req, scope, lease_secs);
+    let reservation = scope.reservation_for(client, mac);
+    apply_scope_options(&mut msg, req, scope, reservation, lease_secs);
 
     Outcome::Reply(Reply {
         msg,
@@ -577,7 +606,8 @@ fn on_request<S: LeaseStore + ?Sized>(
 
     let mut msg = base_reply(req, MessageType::Ack, ctx.server_ip);
     msg.set_yiaddr(alloc.ip).set_ciaddr(req.ciaddr());
-    apply_scope_options(&mut msg, req, scope, lease_secs);
+    let reservation = scope.reservation_for(client, mac);
+    apply_scope_options(&mut msg, req, scope, reservation, lease_secs);
 
     Outcome::Reply(Reply {
         msg,
@@ -634,12 +664,14 @@ fn on_release<S: LeaseStore + ?Sized>(
     }
 }
 
-fn on_inform(scope: &Scope, req: &Message, ctx: RecvCtx) -> Outcome {
+fn on_inform(scope: &Scope, req: &Message, client: &ClientId, ctx: RecvCtx) -> Outcome {
     // 客户端自己有地址，只想要网络参数。回 ACK 但不分配、不建租约。
     let mut msg = base_reply(req, MessageType::Ack, ctx.server_ip);
     msg.set_yiaddr(Ipv4Addr::UNSPECIFIED)
         .set_ciaddr(req.ciaddr());
-    apply_scope_options(&mut msg, req, scope, scope.lease_secs);
+    let mac = hardware_mac(req, client);
+    let reservation = scope.reservation_for(client, mac);
+    apply_scope_options(&mut msg, req, scope, reservation, scope.lease_secs);
     // INFORM 的应答不能带租期
     msg.opts_mut().remove(OptionCode::AddressLeaseTime);
     msg.opts_mut().remove(OptionCode::Renewal);

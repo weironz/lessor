@@ -54,6 +54,12 @@ export const getReservations = (id) => json(`/api/scopes/${id}/reservations`)
 export const addReservation = (id, body) =>
   json(`/api/scopes/${id}/reservations`, { method: 'POST', body: JSON.stringify(body) })
 
+export const patchReservation = (id, client, body) =>
+  json(`/api/scopes/${id}/reservations/${encodeURIComponent(client)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  })
+
 export const deleteReservation = (id, client) =>
   json(`/api/scopes/${id}/reservations/${encodeURIComponent(client)}`, { method: 'DELETE' })
 

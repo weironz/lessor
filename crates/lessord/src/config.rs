@@ -384,6 +384,7 @@ pub fn parse_reservation(s: &str) -> Result<Reservation> {
             .parse()
             .with_context(|| format!("IP {ip} 不合法"))?,
         hostname: parts.next().map(|h| h.trim().to_owned()),
+        boot: None,
     })
 }
 
