@@ -390,6 +390,31 @@ impl Counters {
     }
 }
 
+/// 单条租约的实时连通性探测结果（不落盘，反映“此刻网线那头是否在线”）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseReachability {
+    pub online: bool,
+    pub is_bmc: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<discovery::ProbeMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    pub checked_at: UnixTime,
+}
+
+/// 给界面和管理接口返回的租约视图：在核心 `Lease` 上附加实时在线探测结果。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseView {
+    #[serde(flatten)]
+    pub lease: Lease,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reachability: Option<LeaseReachability>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<RwLock<Inner>>,
@@ -411,6 +436,14 @@ pub struct AppState {
     /// 已知被静态占用的地址。后台探测填充，分配路径只读 ——
     /// 查缓存是纳秒级的，不会拖慢握手。
     pub occupied: crate::conflict::Occupied,
+    /// 已知租约的最近一次在线探测结果。单独加锁，探测绝不阻塞 DHCP 握手。
+    lease_probes: Arc<RwLock<HashMap<(ScopeId, Ipv4Addr), LeaseReachability>>>,
+    /// 防抖代际号：短时间内连续 ACK（如同一台 B200 的 BMC + HMC 同时拿地址）
+    /// 合并成一轮探测。
+    probe_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// 是否在 ACK / 链路变化后自动发起单作用域快速在线探测。
+    /// 默认关闭，保证单测与 `--no-probe` / `--observe` 下零主动发包。
+    auto_probe: bool,
     /// 开了 --capture 时，收到的每个包都原样存一份。给真机 BMC 取证用。
     capture: Option<Arc<crate::capture::Capture>>,
     /// 只看不答。挂在生产网段上取证时必须开 —— 那儿已经有别人在发地址了。
@@ -425,6 +458,10 @@ pub struct AppState {
 pub struct ScopePatch {
     pub name: Option<String>,
     pub enabled: Option<bool>,
+    /// 直连作用域切换本机监听地址（同步重算网段、排除项与旧网段租约）。
+    pub server_ip: Option<Ipv4Addr>,
+    /// 配合 `server_ip` 使用的新前缀长度；省略时沿用原前缀。
+    pub prefix: Option<u8>,
     pub pool: Option<(Ipv4Addr, Ipv4Addr)>,
     pub router: Option<Option<Ipv4Addr>>,
     pub dns: Option<Vec<Ipv4Addr>>,
@@ -500,6 +537,13 @@ impl AppState {
         self
     }
 
+    /// 开启或关闭 ACK 后的自动租约在线探测。
+    #[must_use]
+    pub fn with_auto_probe(mut self, enabled: bool) -> Self {
+        self.auto_probe = enabled;
+        self
+    }
+
     /// 是不是只看不答。
     pub fn observing(&self) -> bool {
         self.observe
@@ -552,6 +596,9 @@ impl AppState {
             counters: Arc::new(Counters::default()),
             bound_listeners: Arc::default(),
             occupied,
+            lease_probes: Arc::new(RwLock::new(HashMap::new())),
+            probe_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            auto_probe: false,
             capture: None,
             observe: false,
             default_boot: None,
@@ -776,6 +823,34 @@ impl AppState {
             },
         };
 
+        let ack_target = match &outcome {
+            Outcome::Reply(r)
+                if reply_label(&r.msg) == "ACK" && !r.msg.yiaddr().is_unspecified() =>
+            {
+                Some((r.scope_id, r.msg.yiaddr()))
+            }
+            _ => None,
+        };
+        if let Some((scope_id, ip)) = ack_target {
+            let mut probes = self.lease_probes.write().await;
+            let prev = probes.get(&(scope_id, ip)).cloned();
+            probes.insert(
+                (scope_id, ip),
+                LeaseReachability {
+                    online: true,
+                    is_bmc: prev.as_ref().is_some_and(|p| p.is_bmc),
+                    via: prev.as_ref().and_then(|p| p.via),
+                    port: prev.as_ref().and_then(|p| p.port),
+                    rtt_ms: prev.as_ref().and_then(|p| p.rtt_ms),
+                    checked_at: at,
+                },
+            );
+            drop(probes);
+            if self.auto_probe {
+                self.schedule_scope_probe(scope_id, std::time::Duration::from_millis(800));
+            }
+        }
+
         let changed = !matches!(outcome, Outcome::Drop(_));
         self.emit(Event::Packet(ev));
         if changed {
@@ -784,9 +859,156 @@ impl AppState {
         outcome
     }
 
+    /// 延迟并防抖地发起一次单作用域在线探测。
+    ///
+    /// 同一台 B200 上电或插线时，主板 BMC 和 HMC 往往会在几百毫秒内先后拿完
+    /// 地址；合并成一次探测既减少冗余包，又能顺便把已拔掉的旧机器标成离线。
+    pub fn schedule_scope_probe(&self, scope_id: ScopeId, delay: std::time::Duration) {
+        let token = self
+            .probe_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let state = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if state.probe_gen.load(std::sync::atomic::Ordering::SeqCst) != token {
+                return;
+            }
+            let _ = state
+                .probe_leases(Some(scope_id), std::time::Duration::from_millis(450))
+                .await;
+        });
+    }
+
     pub async fn leases(&self) -> Vec<Lease> {
         let g = self.inner.read().await;
         g.store.all()
+    }
+
+    /// 返回附带实时在线状态的租约视图，供管理界面和探测接口使用。
+    pub async fn lease_views(&self) -> Vec<LeaseView> {
+        let leases = self.leases().await;
+        let probes = self.lease_probes.read().await;
+        leases
+            .into_iter()
+            .map(|lease| {
+                let reachability = probes.get(&(lease.scope_id, lease.ip)).cloned();
+                LeaseView {
+                    lease,
+                    reachability,
+                }
+            })
+            .collect()
+    }
+
+    /// 并发探测已有租约此刻是否在线（RMCP UDP 623 + TCP 443/80/22）。
+    ///
+    /// 只探测当前租约表里的地址，不做整段扫描；单次调用通常在几百毫秒内返回。
+    pub async fn probe_leases(
+        &self,
+        scope_id: Option<ScopeId>,
+        timeout: std::time::Duration,
+    ) -> Vec<LeaseView> {
+        let (all_leases, scopes, listeners) = {
+            let g = self.inner.read().await;
+            (g.store.all(), g.server.scopes.clone(), g.listeners.clone())
+        };
+
+        let mut by_scope: HashMap<ScopeId, Vec<Ipv4Addr>> = HashMap::new();
+        for lease in &all_leases {
+            if scope_id.is_some_and(|want| lease.scope_id != want) {
+                continue;
+            }
+            if matches!(
+                lease.state,
+                lessor_core::LeaseState::Free | lessor_core::LeaseState::Declined
+            ) {
+                continue;
+            }
+            by_scope.entry(lease.scope_id).or_default().push(lease.ip);
+        }
+
+        let mut jobs = tokio::task::JoinSet::new();
+        for (sid, ips) in by_scope {
+            let bind = scopes
+                .iter()
+                .find(|s| s.id == sid && !s.via_relay)
+                .and_then(|s| {
+                    listeners
+                        .iter()
+                        .find(|l| s.contains(l.server_ip))
+                        .map(|l| l.server_ip)
+                });
+            jobs.spawn(async move {
+                let results = discovery::probe_hosts(&ips, bind, timeout).await;
+                (sid, results)
+            });
+        }
+
+        let checked_at = now();
+        let mut updates: Vec<(ScopeId, discovery::Reachability)> = Vec::new();
+        while let Some(res) = jobs.join_next().await {
+            if let Ok((sid, list)) = res {
+                for item in list {
+                    updates.push((sid, item));
+                }
+            }
+        }
+
+        let valid_keys: std::collections::HashSet<(ScopeId, Ipv4Addr)> =
+            all_leases.iter().map(|l| (l.scope_id, l.ip)).collect();
+        {
+            let mut probes = self.lease_probes.write().await;
+            probes.retain(|k, _| valid_keys.contains(k));
+            for (sid, item) in updates {
+                probes.insert(
+                    (sid, item.ip),
+                    LeaseReachability {
+                        online: item.online,
+                        is_bmc: item.is_bmc,
+                        via: item.via,
+                        port: item.port,
+                        rtt_ms: item.rtt_ms,
+                        checked_at,
+                    },
+                );
+            }
+        }
+
+        self.emit(Event::LeasesChanged);
+        self.lease_views().await
+    }
+
+    /// 网卡链路断开（拔线）时，把该作用域下所有租约立即标为离线。
+    pub async fn mark_scope_leases_offline(&self, scope_id: ScopeId) {
+        let ips: Vec<Ipv4Addr> = self
+            .leases()
+            .await
+            .into_iter()
+            .filter(|l| l.scope_id == scope_id)
+            .map(|l| l.ip)
+            .collect();
+        if ips.is_empty() {
+            return;
+        }
+        let checked_at = now();
+        {
+            let mut probes = self.lease_probes.write().await;
+            for ip in ips {
+                probes.insert(
+                    (scope_id, ip),
+                    LeaseReachability {
+                        online: false,
+                        is_bmc: false,
+                        via: None,
+                        port: None,
+                        rtt_ms: None,
+                        checked_at,
+                    },
+                );
+            }
+        }
+        self.emit(Event::LeasesChanged);
     }
 
     /// 获取一次“在这个作用域上扫描”所需的本机监听地址。
@@ -1236,8 +1458,8 @@ impl AppState {
 
     /// 改一个作用域的可变部分。
     ///
-    /// 网段和监听器不给改 —— 那等于换一个作用域，让人删了重建更清楚，
-    /// 也免得改到一半和别的作用域抢监听器。
+    /// 直连作用域允许原地切换本机监听地址与前缀：会自动拉起新监听器、
+    /// 更新子网与指向旧本机地址的引导参数，并清理旧网段的租约与越界保留。
     pub async fn patch_scope(
         &self,
         id: ScopeId,
@@ -1252,6 +1474,97 @@ impl AppState {
 
         // 改在副本上验证，通过了才落回去 —— 免得校验失败时留下半改的状态
         let mut next = g.server.scopes[index].clone();
+        let old_subnet = next.subnet;
+        let old_prefix = next.prefix;
+        let old_server_ip = (!next.via_relay)
+            .then(|| {
+                g.listeners
+                    .iter()
+                    .find(|l| next.contains(l.server_ip))
+                    .map(|l| l.server_ip)
+            })
+            .flatten();
+
+        let mut problems: Vec<String> = Vec::new();
+        let mut listeners = g.listeners.clone();
+        let mut listener_to_start: Option<Listener> = None;
+
+        if patch.server_ip.is_some() || patch.prefix.is_some() {
+            if next.via_relay {
+                problems.push("经 DHCP 中继的作用域不支持原地修改网段和监听地址".into());
+            } else {
+                let new_prefix = patch.prefix.unwrap_or(next.prefix);
+                if new_prefix == 0 || new_prefix > 32 {
+                    problems.push("前缀长度要在 1-32 之间".into());
+                } else if let Some(new_ip) = patch.server_ip.or(old_server_ip) {
+                    let mask = u32::MAX
+                        .checked_shl(32 - u32::from(new_prefix))
+                        .unwrap_or(0);
+                    let new_subnet = Ipv4Addr::from(u32::from(new_ip) & mask);
+                    let subnet_changed = new_subnet != old_subnet || new_prefix != old_prefix;
+                    let listener_changed = old_server_ip != Some(new_ip);
+
+                    if subnet_changed || listener_changed {
+                        if !listeners.iter().any(|l| l.server_ip == new_ip) {
+                            match Listener::for_local_address(new_ip) {
+                                Ok(l) => {
+                                    listeners.push(l.clone());
+                                    listener_to_start = Some(l);
+                                }
+                                Err(error) => problems.push(error.to_string()),
+                            }
+                        }
+
+                        next.subnet = new_subnet;
+                        next.prefix = new_prefix;
+                        let in_new_subnet =
+                            |ip: Ipv4Addr| (u32::from(ip) & mask) == u32::from(new_subnet);
+
+                        // 移除旧本机地址的单点排除和跨网段残留排除，再确保新本机地址被排除。
+                        next.exclusions.retain(|r| {
+                            let is_old_self = old_server_ip
+                                .is_some_and(|old| r.start == old && r.end == old && old != new_ip);
+                            !is_old_self && in_new_subnet(r.start) && in_new_subnet(r.end)
+                        });
+                        if !next.exclusions.iter().any(|r| r.contains(new_ip)) {
+                            next.exclusions.push(
+                                lessor_core::Range::new(new_ip, new_ip)
+                                    .expect("单地址范围总是有效"),
+                            );
+                        }
+
+                        // 越出新子网的静态保留已无效，随网段切换一并清理。
+                        next.reservations.retain(|r| in_new_subnet(r.ip));
+
+                        // 若引导参数仍指向旧本机地址且本次未显式改 boot，自动改写到新本机地址。
+                        if patch.boot.is_none()
+                            && let (Some(old_ip), Some(boot)) = (old_server_ip, next.boot.as_mut())
+                            && old_ip != new_ip
+                        {
+                            rewrite_boot_host(boot, old_ip, new_ip);
+                        }
+
+                        // 旧监听器若不再被其他作用域使用，顺手清理，避免监听器表残留死地址。
+                        if let Some(old_ip) = old_server_ip
+                            && old_ip != new_ip
+                        {
+                            let still_used = g
+                                .server
+                                .scopes
+                                .iter()
+                                .filter(|s| s.id != id)
+                                .any(|s| s.via_relay || s.contains(old_ip));
+                            if !still_used {
+                                listeners.retain(|l| l.server_ip != old_ip);
+                            }
+                        }
+                    }
+                } else {
+                    problems.push("需要指定新的本机监听地址".into());
+                }
+            }
+        }
+
         if let Some(name) = patch.name {
             next.name = name;
         }
@@ -1280,22 +1593,48 @@ impl AppState {
             next.boot = boot.filter(|b| !b.is_empty());
         }
 
-        let mut problems: Vec<String> = next.validate().iter().map(ToString::to_string).collect();
+        problems.extend(next.validate().iter().map(ToString::to_string));
         problems.extend(next.boot_problems());
         if let Some(error) = crate::config::scope_conflict(
             &next,
             g.server.scopes.iter().filter(|s| s.id != id),
-            &g.listeners,
+            &listeners,
         ) {
             problems.push(error);
         }
         if !problems.is_empty() {
             return Err(ConfigChangeError::Invalid(problems));
         }
+
+        let subnet_changed = next.subnet != old_subnet || next.prefix != old_prefix;
         let mut config = g.config();
         config.scopes[index] = next;
+        config.listeners = listeners;
         self.commit_config(&mut g, config)?;
+
+        let dropped_leases = if subnet_changed {
+            g.discoveries.remove(&id);
+            g.store.clear_scope(id)
+        } else {
+            0
+        };
         drop(g);
+
+        if let (Some(tx), Some(l)) = (&self.new_listener, listener_to_start) {
+            let _ = tx.send(l);
+        }
+
+        if subnet_changed {
+            self.lease_probes
+                .write()
+                .await
+                .retain(|(sid, _), _| *sid != id);
+            self.persist_discoveries().await;
+            if dropped_leases > 0 {
+                self.emit(Event::LeasesChanged);
+            }
+            self.emit(Event::DevicesChanged);
+        }
 
         self.emit(Event::ScopesChanged);
         Ok(())
@@ -1318,6 +1657,10 @@ impl AppState {
         g.discoveries.remove(&id);
         drop(g);
 
+        self.lease_probes
+            .write()
+            .await
+            .retain(|(sid, _), _| *sid != id);
         self.persist_discoveries().await;
         self.emit(Event::ScopesChanged);
         if dropped > 0 {
@@ -1397,19 +1740,128 @@ impl AppState {
     pub async fn revoke(&self, scope: ScopeId, ip: Ipv4Addr) -> bool {
         let removed = self.inner.write().await.store.remove(scope, ip).is_some();
         if removed {
+            self.lease_probes.write().await.remove(&(scope, ip));
             self.emit(Event::LeasesChanged);
         }
         removed
     }
 
+    /// 批量清理租约：可按作用域过滤，也可只清理最近一次探测确认离线的租约。
+    pub async fn clear_leases(&self, scope: Option<ScopeId>, offline_only: bool) -> usize {
+        if offline_only {
+            let offline_keys: Vec<(ScopeId, Ipv4Addr)> = {
+                let probes = self.lease_probes.read().await;
+                probes
+                    .iter()
+                    .filter(|((sid, _), status)| {
+                        !status.online && scope.is_none_or(|want| *sid == want)
+                    })
+                    .map(|(k, _)| *k)
+                    .collect()
+            };
+            if offline_keys.is_empty() {
+                return 0;
+            }
+            let mut cleared = 0;
+            {
+                let mut g = self.inner.write().await;
+                for (sid, ip) in &offline_keys {
+                    if g.store.remove(*sid, *ip).is_some() {
+                        cleared += 1;
+                    }
+                }
+            }
+            if cleared > 0 {
+                let mut probes = self.lease_probes.write().await;
+                for key in offline_keys {
+                    probes.remove(&key);
+                }
+                drop(probes);
+                self.emit(Event::LeasesChanged);
+            }
+            return cleared;
+        }
+
+        let cleared = {
+            let mut g = self.inner.write().await;
+            match scope {
+                Some(id) => g.store.clear_scope(id),
+                None => {
+                    let sids: std::collections::HashSet<ScopeId> =
+                        g.store.all().into_iter().map(|l| l.scope_id).collect();
+                    let mut total = 0;
+                    for sid in sids {
+                        total += g.store.clear_scope(sid);
+                    }
+                    total
+                }
+            }
+        };
+
+        if cleared > 0 {
+            let mut probes = self.lease_probes.write().await;
+            match scope {
+                Some(id) => probes.retain(|(sid, _), _| *sid != id),
+                None => probes.clear(),
+            }
+            drop(probes);
+            self.emit(Event::LeasesChanged);
+        }
+        cleared
+    }
+
     /// 清掉过期租约。返回清理条数。
     pub async fn reap(&self) -> usize {
-        let n = self.inner.write().await.store.reap(now());
+        let (n, remaining) = {
+            let mut g = self.inner.write().await;
+            let n = g.store.reap(now());
+            let remaining: std::collections::HashSet<(ScopeId, Ipv4Addr)> = if n > 0 {
+                g.store
+                    .all()
+                    .into_iter()
+                    .map(|l| (l.scope_id, l.ip))
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+            (n, remaining)
+        };
         if n > 0 {
+            self.lease_probes
+                .write()
+                .await
+                .retain(|k, _| remaining.contains(k));
             self.emit(Event::Reaped { count: n });
             self.emit(Event::LeasesChanged);
         }
         n
+    }
+}
+
+/// 直连作用域切换本机地址时，把仍指向旧本机 IP 的引导参数同步更新到新 IP。
+fn rewrite_boot_host(boot: &mut lessor_core::BootConfig, old_ip: Ipv4Addr, new_ip: Ipv4Addr) {
+    if boot.next_server == Some(old_ip) {
+        boot.next_server = Some(new_ip);
+    }
+    let old_s = old_ip.to_string();
+    let new_s = new_ip.to_string();
+    if boot.server_name.as_deref() == Some(old_s.as_str()) {
+        boot.server_name = Some(new_s.clone());
+    }
+    for field in [&mut boot.filename, &mut boot.http_url, &mut boot.ipxe_url] {
+        if let Some(url) = field.as_mut() {
+            let prefix = format!("://{old_s}");
+            if let Some(pos) = url.find(&prefix) {
+                let after = pos + prefix.len();
+                let boundary = url
+                    .as_bytes()
+                    .get(after)
+                    .is_none_or(|b| matches!(b, b':' | b'/' | b'?' | b'#'));
+                if boundary {
+                    url.replace_range(pos + 3..after, &new_s);
+                }
+            }
+        }
     }
 }
 
@@ -1520,5 +1972,164 @@ mod tests {
             matches!(err, ConfigChangeError::Invalid(problems) if problems[0].contains("5 分钟"))
         );
         assert_eq!(state.discovery_settings().await.mode, DiscoveryMode::Manual);
+    }
+
+    #[tokio::test]
+    async fn clear_leases_supports_offline_only_and_full_clear() {
+        let mut scope = lessor_core::Scope::new(1, "direct", Ipv4Addr::new(10, 2, 10, 0), 24);
+        scope.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 2, 10, 3), Ipv4Addr::new(10, 2, 10, 10))
+                .unwrap(),
+        );
+        let state = AppState::new(Config {
+            listeners: vec![Listener {
+                server_ip: Ipv4Addr::new(10, 2, 10, 1),
+                iface: None,
+            }],
+            scopes: vec![scope],
+            discovery: DiscoverySettings::default(),
+        });
+
+        let bind_client = |chaddr: [u8; 6], ip: Ipv4Addr| {
+            use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode};
+            let mut req = Message::default();
+            req.set_opcode(Opcode::BootRequest).set_chaddr(&chaddr);
+            req.opts_mut()
+                .insert(DhcpOption::MessageType(MessageType::Request));
+            req.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+            req.opts_mut()
+                .insert(DhcpOption::ServerIdentifier(Ipv4Addr::new(10, 2, 10, 1)));
+            req
+        };
+
+        let server_ip = Ipv4Addr::new(10, 2, 10, 1);
+        state
+            .handle_packet(
+                &bind_client([0x9c, 0x6b, 0, 0, 0, 1], Ipv4Addr::new(10, 2, 10, 3)),
+                server_ip,
+            )
+            .await;
+        state
+            .handle_packet(
+                &bind_client([0x9c, 0x6b, 0, 0, 0, 2], Ipv4Addr::new(10, 2, 10, 4)),
+                server_ip,
+            )
+            .await;
+
+        // 模拟拔线后再有一台新机器上线
+        state.mark_scope_leases_offline(ScopeId(1)).await;
+        state
+            .handle_packet(
+                &bind_client([0x9c, 0x6b, 0, 0, 0, 3], Ipv4Addr::new(10, 2, 10, 5)),
+                server_ip,
+            )
+            .await;
+
+        let views = state.lease_views().await;
+        assert_eq!(views.len(), 3);
+        let online_ips: Vec<Ipv4Addr> = views
+            .iter()
+            .filter(|v| v.reachability.as_ref().is_some_and(|r| r.online))
+            .map(|v| v.lease.ip)
+            .collect();
+        assert_eq!(online_ips, vec![Ipv4Addr::new(10, 2, 10, 5)]);
+
+        // 仅清理离线：只删 .3 和 .4，保留当前在线的 .5
+        assert_eq!(state.clear_leases(Some(ScopeId(1)), true).await, 2);
+        let remaining = state.leases().await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].ip, Ipv4Addr::new(10, 2, 10, 5));
+
+        // 全部清空
+        assert_eq!(state.clear_leases(None, false).await, 1);
+        assert!(state.leases().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn patch_scope_can_switch_direct_subnet_and_listener_in_place() {
+        let old_ip = Ipv4Addr::new(10, 2, 10, 234);
+        let new_ip = Ipv4Addr::LOCALHOST;
+        let mut scope = lessor_core::Scope::new(1, "以太网", Ipv4Addr::new(10, 2, 10, 0), 24);
+        scope.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 2, 10, 2), Ipv4Addr::new(10, 2, 10, 99))
+                .unwrap(),
+        );
+        scope
+            .exclusions
+            .push(lessor_core::Range::new(old_ip, old_ip).unwrap());
+        scope.router = Some(old_ip);
+        scope.reservations.push(lessor_core::Reservation {
+            client: lessor_core::ClientId::Mac(lessor_core::MacAddr([1, 2, 3, 4, 5, 6])),
+            ip: Ipv4Addr::new(10, 2, 10, 50),
+            hostname: None,
+        });
+        scope.boot = Some(lessor_core::BootConfig {
+            next_server: Some(old_ip),
+            http_url: Some("http://10.2.10.234:8088/boot/ipxe.efi".into()),
+            ..Default::default()
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = AppState::new(Config {
+            listeners: vec![Listener {
+                server_ip: old_ip,
+                iface: None,
+            }],
+            scopes: vec![scope],
+            discovery: DiscoverySettings::default(),
+        })
+        .with_listener_spawner(tx);
+
+        // 先在旧网段发一条租约
+        {
+            use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode};
+            let mut req = Message::default();
+            req.set_opcode(Opcode::BootRequest)
+                .set_chaddr(&[1, 2, 3, 4, 5, 6]);
+            req.opts_mut()
+                .insert(DhcpOption::MessageType(MessageType::Request));
+            req.opts_mut()
+                .insert(DhcpOption::RequestedIpAddress(Ipv4Addr::new(10, 2, 10, 50)));
+            req.opts_mut().insert(DhcpOption::ServerIdentifier(old_ip));
+            state.handle_packet(&req, old_ip).await;
+            assert_eq!(state.leases().await.len(), 1);
+        }
+
+        state
+            .patch_scope(
+                ScopeId(1),
+                ScopePatch {
+                    server_ip: Some(new_ip),
+                    prefix: Some(24),
+                    pool: Some((Ipv4Addr::new(127, 0, 0, 10), Ipv4Addr::new(127, 0, 0, 50))),
+                    router: Some(Some(new_ip)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (scopes, listeners) = state.scopes_and_listeners().await;
+        assert_eq!(scopes[0].subnet, Ipv4Addr::new(127, 0, 0, 0));
+        assert_eq!(scopes[0].prefix, 24);
+        assert_eq!(scopes[0].router, Some(new_ip));
+        assert!(
+            scopes[0].reservations.is_empty(),
+            "越界旧静态保留应自动清理"
+        );
+        assert!(
+            scopes[0].exclusions.iter().any(|r| r.contains(new_ip)),
+            "新本机地址必须被排除在地址池外"
+        );
+        let boot = scopes[0].boot.as_ref().unwrap();
+        assert_eq!(boot.next_server, Some(new_ip));
+        assert_eq!(
+            boot.http_url.as_deref(),
+            Some("http://127.0.0.1:8088/boot/ipxe.efi")
+        );
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].server_ip, new_ip);
+        assert_eq!(rx.try_recv().unwrap().server_ip, new_ip);
+        assert!(state.leases().await.is_empty(), "旧网段租约应自动清空");
     }
 }

@@ -21,7 +21,9 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::debug;
 
 use crate::config::{DiscoveryMode, DiscoverySettings, Listener};
-use crate::state::{AppState, ConfigChangeError, DiscoveryTargetError, ScopeStatus, now};
+use crate::state::{
+    AppState, ConfigChangeError, DiscoveryTargetError, LeaseView, ScopeStatus, now,
+};
 use crate::ui::Assets;
 
 pub fn router(state: AppState) -> Router {
@@ -30,7 +32,8 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/api/state", get(get_state))
-        .route("/api/leases", get(get_leases))
+        .route("/api/leases", get(get_leases).delete(clear_leases))
+        .route("/api/leases/probe", post(probe_leases))
         .route("/api/leases/{scope_id}/{ip}", delete(revoke_lease))
         .route("/api/interfaces", get(get_interfaces))
         .route("/api/settings", patch(patch_settings))
@@ -232,6 +235,8 @@ async fn post_scope(State(state): State<AppState>, Json(req): Json<NewScope>) ->
 struct ScopePatchReq {
     name: Option<String>,
     enabled: Option<bool>,
+    server_ip: Option<Ipv4Addr>,
+    prefix: Option<u8>,
     pool_start: Option<Ipv4Addr>,
     pool_end: Option<Ipv4Addr>,
     /// 显式传 null 可以清掉网关，所以是双层 Option
@@ -270,6 +275,8 @@ async fn patch_scope(
     let patch = crate::state::ScopePatch {
         name: req.name,
         enabled: req.enabled,
+        server_ip: req.server_ip,
+        prefix: req.prefix,
         pool,
         router: req.router,
         dns: req.dns,
@@ -299,9 +306,9 @@ struct NewReservation {
 }
 
 /// 解析界面传来的客户端标识。裸 MAC 是常态，option 61 形式留给
-/// systemd-networkd 那类发 DUID 的客户端。
+/// systemd-networkd / OpenBMC 那类发 DUID 的客户端。
 fn parse_client(s: &str) -> Option<lessor_core::ClientId> {
-    if let Some(hex) = s.strip_prefix("opt61:") {
+    if let Some(hex) = s.strip_prefix("opt61:").or_else(|| s.strip_prefix("id:")) {
         let bytes: Option<Vec<u8>> = (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
@@ -410,8 +417,42 @@ async fn get_state(State(st): State<AppState>) -> Json<StateResponse> {
     })
 }
 
-async fn get_leases(State(st): State<AppState>) -> Json<Vec<Lease>> {
-    Json(st.leases().await)
+async fn get_leases(State(st): State<AppState>) -> Json<Vec<LeaseView>> {
+    Json(st.lease_views().await)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ClearLeasesQuery {
+    scope_id: Option<u32>,
+    #[serde(default)]
+    offline_only: bool,
+}
+
+async fn clear_leases(
+    State(st): State<AppState>,
+    Query(query): Query<ClearLeasesQuery>,
+) -> Json<serde_json::Value> {
+    let cleared = st
+        .clear_leases(query.scope_id.map(ScopeId), query.offline_only)
+        .await;
+    Json(serde_json::json!({ "cleared": cleared }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ProbeLeasesRequest {
+    scope_id: Option<u32>,
+    timeout_ms: Option<u64>,
+}
+
+async fn probe_leases(
+    State(st): State<AppState>,
+    body: Option<Json<ProbeLeasesRequest>>,
+) -> Json<Vec<LeaseView>> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(450).clamp(150, 3_000));
+    Json(st.probe_leases(req.scope_id.map(ScopeId), timeout).await)
 }
 
 // ---------- Relay 租约候选（给 bmc-provisioner 等自动化消费者） ----------
@@ -1053,6 +1094,8 @@ mod tests {
             Json(ScopePatchReq {
                 name: Some("renamed".into()),
                 enabled: None,
+                server_ip: None,
+                prefix: None,
                 pool_start: None,
                 pool_end: None,
                 router: None,

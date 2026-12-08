@@ -11,7 +11,7 @@ use serde::Serialize;
 
 pub mod platform;
 
-pub use platform::{restore_dhcp, set_static};
+pub use platform::{LinkState, link_state, restore_dhcp, set_static};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -112,6 +112,8 @@ pub struct Interface {
     /// 有 IPv4 地址就当作可用 —— 跨平台拿链路状态不可靠，
     /// 而对本工具来说"能不能在上面发地址"才是真正关心的事。
     pub has_address: bool,
+    /// 网卡物理/逻辑链路状态。现场直连换机时用于感知拔线与重插。
+    pub link_state: LinkState,
 }
 
 impl Interface {
@@ -149,6 +151,7 @@ pub fn interfaces() -> Result<Vec<Interface>> {
                     ipv4: Vec::new(),
                     is_loopback: false,
                     has_address: false,
+                    link_state: LinkState::Unknown,
                 });
                 out.last_mut().expect("刚推入")
             }
@@ -172,6 +175,10 @@ pub fn interfaces() -> Result<Vec<Interface>> {
             }
         }
         entry.has_address = !entry.ipv4.is_empty();
+    }
+
+    for entry in &mut out {
+        entry.link_state = platform::link_state(&entry.name, entry.index);
     }
 
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -244,5 +251,13 @@ mod tests {
             seen.dedup();
             assert_eq!(seen.len(), i.ipv4.len(), "网卡 {} 的地址有重复", i.name);
         }
+    }
+
+    #[test]
+    fn active_loopback_reports_link_state_without_error() {
+        let ifs = interfaces().unwrap();
+        let loopback = ifs.iter().find(|i| i.is_loopback).expect("应当有环回口");
+        // Windows 环回口为 Operational(Up)，Linux 环回口为 unknown 或 up；绝不该是 Down。
+        assert_ne!(loopback.link_state, LinkState::Down);
     }
 }

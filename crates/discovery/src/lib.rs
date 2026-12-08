@@ -25,9 +25,11 @@ use tokio::net::UdpSocket;
 use tracing::debug;
 
 pub mod neighbor;
+pub mod probe;
 pub mod rmcp;
 
 pub use neighbor::Neighbor;
+pub use probe::{ProbeMethod, Reachability, probe_hosts};
 
 /// 是怎么发现这台设备的。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

@@ -11,6 +11,7 @@ mod conflict;
 mod dhcp;
 mod discovery_refresh;
 mod health;
+mod link_watch;
 mod service;
 mod sqlite;
 mod state;
@@ -548,7 +549,10 @@ async fn main() -> Result<()> {
         }
         None => None,
     };
-    state = state.with_capture(capture).with_observe(observe);
+    state = state
+        .with_capture(capture)
+        .with_observe(observe)
+        .with_auto_probe(!no_probe && !observe);
     if observe {
         warn!("只看不答模式：会收包、会记录、界面上能看到本来会怎么答，但不会往网络上发任何东西");
     }
@@ -632,6 +636,12 @@ async fn main() -> Result<()> {
         tasks.spawn(async move {
             conflict::sweeper(st, occ, std::time::Duration::from_secs(60)).await;
         });
+
+        if !observe {
+            // 直连网口插拔换机时，自动刷新该作用域租约的在线状态。
+            let st = state.clone();
+            tasks.spawn(async move { link_watch::run(st).await });
+        }
 
         // 启动时探一次同网段有没有别的 DHCP 服务器。
         // 这是安全红线：把 DHCP 插进已有 DHCP 的网段会让机器装到一半失联。

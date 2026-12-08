@@ -1,5 +1,5 @@
 <script>
-  import { patchScope, deleteScope } from './api.js'
+  import { deleteScope, getInterfaces, patchScope } from './api.js'
   import Reservations from './Reservations.svelte'
   import NewScope from './NewScope.svelte'
 
@@ -11,7 +11,17 @@
   let managing = $state(null)
   let adding = $state(false)
   let editing = $state(null)
-  let draft = $state({ name: '', poolStart: '', poolEnd: '', router: '', leaseSecs: '' })
+  let localAddrs = $state([])
+  let draft = $state({
+    name: '',
+    serverKey: '',
+    poolStart: '',
+    poolEnd: '',
+    router: '',
+    leaseSecs: '',
+  })
+
+  const LINK_LABEL = { up: '已连接', down: '未插线' }
 
   const pct = (s) => (s.capacity === 0 ? 0 : Math.round((s.used / s.capacity) * 100))
 
@@ -36,16 +46,78 @@
   const toggle = (s) => run(s.id, () => patchScope(s.id, { enabled: !s.enabled }))
   const remove = (s) => run(s.id, () => deleteScope(s.id))
 
+  async function loadLocalAddrs() {
+    try {
+      const list = await getInterfaces()
+      localAddrs = list
+        .filter((i) => !i.isLoopback && i.ipv4.length > 0)
+        .flatMap((i) =>
+          i.ipv4.map((cidr) => ({
+            key: `${cidr.addr}/${cidr.prefix}`,
+            name: i.name,
+            addr: cidr.addr,
+            prefix: cidr.prefix,
+            linkLabel: LINK_LABEL[i.linkState] ?? '',
+          })),
+        )
+    } catch {
+      localAddrs = []
+    }
+  }
+
   function beginEdit(s) {
     err = null
     managing = null
     editing = s.id
     draft = {
       name: s.name,
+      serverKey: s.serverIp ? `${s.serverIp}/${s.prefix}` : '',
       poolStart: s.poolStart ?? '',
       poolEnd: s.poolEnd ?? '',
       router: s.router ?? '',
       leaseSecs: String(s.leaseSecs ?? ''),
+    }
+    if (!s.viaRelay) void loadLocalAddrs()
+  }
+
+  function suggestPoolFor(addr, prefix, prevStart, prevEnd) {
+    if (prefix < 24) return null
+    const base = addr.split('.').slice(0, 3).join('.')
+    const host = Number(addr.split('.')[3])
+    const lastOctet = (ip) => {
+      const m = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.(\d{1,3})$/.exec(ip?.trim() ?? '')
+      return m ? Number(m[1]) : null
+    }
+    const prevS = lastOctet(prevStart)
+    const prevE = lastOctet(prevEnd)
+    if (
+      prevS !== null &&
+      prevE !== null &&
+      prevS >= 1 &&
+      prevE <= 254 &&
+      prevS <= prevE &&
+      (host < prevS || host > prevE)
+    ) {
+      return { start: `${base}.${prevS}`, end: `${base}.${prevE}` }
+    }
+    const range = [
+      [2, 99],
+      [101, 199],
+      [200, 254],
+    ].find(([start, end]) => host < start || host > end)
+    return range ? { start: `${base}.${range[0]}`, end: `${base}.${range[1]}` } : null
+  }
+
+  function onServerChange(s) {
+    const picked = localAddrs.find((a) => a.key === draft.serverKey)
+    if (!picked) return
+    const suggested = suggestPoolFor(picked.addr, picked.prefix, draft.poolStart, draft.poolEnd)
+    if (suggested) {
+      draft.poolStart = suggested.start
+      draft.poolEnd = suggested.end
+    }
+    if (!draft.router || draft.router === s.serverIp || draft.router.startsWith(`${s.subnet.split('.').slice(0, 3).join('.')}.`)) {
+      draft.router = picked.addr
     }
   }
 
@@ -59,15 +131,24 @@
       err = '名称、完整地址池和不少于 30 秒的租期为必填项'
       return
     }
+    const body = {
+      name,
+      poolStart,
+      poolEnd,
+      // 显式 null 是清空网关；后端用双层 Option 区分它与“不修改”。
+      router: router || null,
+      leaseSecs,
+    }
+    if (!s.viaRelay && draft.serverKey) {
+      const [addr, prefixText] = draft.serverKey.split('/')
+      const prefix = Number(prefixText)
+      if (addr && Number.isInteger(prefix) && (addr !== s.serverIp || prefix !== s.prefix)) {
+        body.serverIp = addr
+        body.prefix = prefix
+      }
+    }
     run(s.id, async () => {
-      await patchScope(s.id, {
-        name,
-        poolStart,
-        poolEnd,
-        // 显式 null 是清空网关；后端用双层 Option 区分它与“不修改”。
-        router: router || null,
-        leaseSecs,
-      })
+      await patchScope(s.id, body)
       editing = null
     })
   }
@@ -87,7 +168,7 @@
   />
 {:else}
   <div class="toolbar">
-    <p>切换到其他网卡或网段时，先新增正确的作用域，再停用或删除旧作用域。</p>
+    <p>直连网卡换网段时可直接点卡片上的“编辑”切换本机地址；需要同时服务多个网段时点右侧新增。</p>
     <button class="link" onclick={() => (adding = true)}>新增作用域</button>
   </div>
 {/if}
@@ -129,9 +210,9 @@
           <dd class="mono boot" title={bootSummary(s.boot)}>{bootSummary(s.boot)}</dd>
         </dl>
 
-				{#if !s.viaRelay && s.listenerPresent === false}
+        {#if !s.viaRelay && s.listenerPresent === false}
           <p class="stale">
-            监听地址已不在本机。请用“新增 / 更换网卡”选择当前网卡，再停用或删除此作用域。
+            监听地址已不在本机。请点下方“编辑”直接切换本机网卡地址，或停用此作用域。
           </p>
         {/if}
 
@@ -162,8 +243,25 @@
         </div>
 
         {#if editing === s.id}
+          {@const currentKey = s.serverIp ? `${s.serverIp}/${s.prefix}` : ''}
+          {@const currentPresent = localAddrs.some((a) => a.key === currentKey)}
           <form class="editor" onsubmit={(e) => { e.preventDefault(); saveEdit(s) }}>
             <label>名称<input bind:value={draft.name} /></label>
+            {#if !s.viaRelay}
+              <label>
+                本机网卡 / 网段
+                <select bind:value={draft.serverKey} onchange={() => onServerChange(s)}>
+                  {#if currentKey && !currentPresent}
+                    <option value={currentKey}>{currentKey}（已不在本机）</option>
+                  {/if}
+                  {#each localAddrs as item (item.key + item.name)}
+                    <option value={item.key}>
+                      {item.name} — {item.addr}/{item.prefix}{item.linkLabel ? `（${item.linkLabel}）` : ''}
+                    </option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
             <div class="edit-row">
               <label>地址池起始<input bind:value={draft.poolStart} spellcheck="false" /></label>
               <label>地址池结束<input bind:value={draft.poolEnd} spellcheck="false" /></label>
@@ -175,7 +273,7 @@
             {#if s.viaRelay}
               <p class="hint">Relay 网段、前缀和服务方式不可原地修改；它们决定 giaddr 匹配规则，需新建作用域后再停用旧作用域。</p>
             {:else}
-              <p class="hint">网段、前缀和监听地址不可原地修改；切换网卡请新建作用域。</p>
+              <p class="hint">切换本机网卡地址会同步更新网段与指向旧地址的引导参数，并清理旧网段的租约及越界静态保留。</p>
             {/if}
             <button type="submit" disabled={busy === s.id}>保存修改</button>
           </form>
@@ -317,7 +415,8 @@
   }
   .editor { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--line); }
   .editor label { display: block; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
-  .editor input {
+  .editor input,
+  .editor select {
     width: 100%; box-sizing: border-box; margin-top: 4px; padding: 6px 8px;
     font: inherit; font-size: 12.5px; color: var(--ink); background: var(--bg);
     border: 1px solid var(--line); border-radius: 4px;

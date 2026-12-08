@@ -8,9 +8,19 @@
 use std::net::Ipv4Addr;
 use std::process::Command;
 
+use serde::Serialize;
 use tracing::debug;
 
 use crate::{NetError, Result};
+
+/// 网卡链路状态（网线插拔 / 物理载波）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkState {
+    Up,
+    Down,
+    Unknown,
+}
 
 /// 从命令输出里认出"权限不足"。
 ///
@@ -78,6 +88,11 @@ pub fn restore_dhcp(iface: &str) -> Result<()> {
     imp::restore_dhcp(iface)
 }
 
+/// 读取网卡当前的链路状态（不需要特权）。
+pub fn link_state(iface: &str, index: Option<u32>) -> LinkState {
+    imp::link_state(iface, index)
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
@@ -139,6 +154,63 @@ mod imp {
         );
         Ok(())
     }
+
+    /// Win32 `MIB_IFROW`（`ifmib.h`）。通过 `iphlpapi::GetIfEntry` 零子进程查询
+    /// 网卡实时链路状态，避免轮询 `netsh` 产生进程开销。
+    #[repr(C)]
+    struct MibIfRow {
+        wsz_name: [u16; 256],
+        dw_index: u32,
+        dw_type: u32,
+        dw_mtu: u32,
+        dw_speed: u32,
+        dw_phys_addr_len: u32,
+        b_phys_addr: [u8; 8],
+        dw_admin_status: u32,
+        dw_oper_status: u32,
+        dw_last_change: u32,
+        dw_in_octets: u32,
+        dw_in_ucast_pkts: u32,
+        dw_in_nucast_pkts: u32,
+        dw_in_discards: u32,
+        dw_in_errors: u32,
+        dw_in_unknown_protos: u32,
+        dw_out_octets: u32,
+        dw_out_ucast_pkts: u32,
+        dw_out_nucast_pkts: u32,
+        dw_out_discards: u32,
+        dw_out_errors: u32,
+        dw_out_qlen: u32,
+        dw_descr_len: u32,
+        b_descr: [u8; 256],
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetIfEntry(p_if_row: *mut MibIfRow) -> u32;
+    }
+
+    const IF_OPER_STATUS_CONNECTED: u32 = 4;
+    const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
+
+    pub fn link_state(_iface: &str, index: Option<u32>) -> LinkState {
+        let Some(index) = index else {
+            return LinkState::Unknown;
+        };
+        // SAFETY: `MibIfRow` 是纯 POD 结构体，全零初始化合法；写入 `dw_index` 后
+        // 传入有效可变指针给 Win32 `GetIfEntry`，仅在返回 NO_ERROR(0) 时读取结果。
+        let mut row: MibIfRow = unsafe { std::mem::zeroed() };
+        row.dw_index = index;
+        let status = unsafe { GetIfEntry(&mut row) };
+        if status != 0 {
+            return LinkState::Unknown;
+        }
+        match row.dw_oper_status {
+            IF_OPER_STATUS_CONNECTED | IF_OPER_STATUS_OPERATIONAL => LinkState::Up,
+            0..=3 => LinkState::Down,
+            _ => LinkState::Unknown,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -175,6 +247,25 @@ mod imp {
         debug!("没找到网络管理器，仅清除了地址");
         Ok(())
     }
+
+    pub fn link_state(iface: &str, _index: Option<u32>) -> LinkState {
+        let base = format!("/sys/class/net/{iface}");
+        if let Ok(carrier) = std::fs::read_to_string(format!("{base}/carrier")) {
+            match carrier.trim() {
+                "1" => return LinkState::Up,
+                "0" => return LinkState::Down,
+                _ => {}
+            }
+        }
+        if let Ok(operstate) = std::fs::read_to_string(format!("{base}/operstate")) {
+            return match operstate.trim() {
+                "up" => LinkState::Up,
+                "down" | "lowerlayerdown" | "notpresent" | "dormant" => LinkState::Down,
+                _ => LinkState::Unknown,
+            };
+        }
+        LinkState::Unknown
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -210,6 +301,27 @@ mod imp {
         run(iface, "ipconfig", &["set", iface, "DHCP"])?;
         Ok(())
     }
+
+    pub fn link_state(iface: &str, _index: Option<u32>) -> LinkState {
+        let Ok(out) = Command::new("ifconfig").arg(iface).output() else {
+            return LinkState::Unknown;
+        };
+        if !out.status.success() {
+            return LinkState::Unknown;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(status) = trimmed.strip_prefix("status:") {
+                return match status.trim() {
+                    "active" => LinkState::Up,
+                    "inactive" => LinkState::Down,
+                    _ => LinkState::Unknown,
+                };
+            }
+        }
+        LinkState::Unknown
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
@@ -222,6 +334,10 @@ mod imp {
 
     pub fn restore_dhcp(_iface: &str) -> Result<()> {
         Err(NetError::Unsupported)
+    }
+
+    pub fn link_state(_iface: &str, _index: Option<u32>) -> LinkState {
+        LinkState::Unknown
     }
 }
 

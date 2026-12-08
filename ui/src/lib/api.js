@@ -26,6 +26,21 @@ export const getInterfaces = () => json('/api/interfaces')
 export const revokeLease = (scopeId, ip) =>
   json(`/api/leases/${scopeId}/${ip}`, { method: 'DELETE' })
 
+export const clearLeases = ({ scopeId, offlineOnly = false } = {}) => {
+  const query = new URLSearchParams()
+  if (scopeId !== undefined && scopeId !== null) query.set('scopeId', scopeId)
+  if (offlineOnly) query.set('offlineOnly', 'true')
+  const suffix = query.size ? `?${query}` : ''
+  return json(`/api/leases${suffix}`, { method: 'DELETE' })
+}
+
+export const probeLeases = ({ scopeId, timeoutMs } = {}) => {
+  const body = {}
+  if (scopeId !== undefined && scopeId !== null) body.scopeId = scopeId
+  if (timeoutMs !== undefined && timeoutMs !== null) body.timeoutMs = timeoutMs
+  return json('/api/leases/probe', { method: 'POST', body: JSON.stringify(body) })
+}
+
 export const createScope = (body) =>
   json('/api/scopes', { method: 'POST', body: JSON.stringify(body) })
 
@@ -111,6 +126,16 @@ export function fmtDuration(secs) {
   if (secs < 3600) return `${Math.floor(secs / 60)} 分`
   if (secs < 86400) return `${Math.floor(secs / 3600)} 时`
   return `${Math.floor(secs / 86400)} 天`
+}
+
+export function fmtAgo(unix, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!unix) return '—'
+  const diff = Math.max(0, nowSec - unix)
+  if (diff < 10) return '刚刚'
+  if (diff < 60) return `${diff} 秒前`
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`
+  return `${Math.floor(diff / 86400)} 天前`
 }
 
 export function fmtClock(unix) {

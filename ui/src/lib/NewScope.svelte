@@ -16,8 +16,13 @@
   let relayRouter = $state('')
   let poolStart = $state('')
   let poolEnd = $state('')
+  // 直连默认短租期（5 分钟），逐台插线换机时不易积压旧租约；Relay 默认 1 小时。
+  let leaseSecs = $state('300')
+  let leaseTouched = $state(false)
   let busy = $state(false)
   let err = $state(null)
+
+  const LINK_LABEL = { up: '已连接', down: '未插线' }
 
   // 一张网卡可能同时有普通地址和 APIPA 地址。地址而非网卡名才是
   // DHCP 的监听点，因此必须让用户明确选择哪一个。
@@ -25,6 +30,7 @@
     ifaces.flatMap((i) => i.ipv4.map((cidr) => ({
       key: `${i.name}\u0000${cidr.addr}/${cidr.prefix}`,
       name: i.name,
+      linkLabel: LINK_LABEL[i.linkState] ?? '',
       cidr,
     }))),
   )
@@ -88,6 +94,7 @@
             poolStart,
             poolEnd,
             router: relayRouter,
+            leaseSecs: Number(leaseSecs),
             viaRelay: true,
           }
         : {
@@ -97,6 +104,7 @@
             poolStart,
             poolEnd,
             router: c.addr,
+            leaseSecs: Number(leaseSecs),
           }
       const created = await createScope(body)
       oncreated?.({
@@ -127,8 +135,8 @@
     {:else}
       <fieldset class="mode">
         <legend>服务方式</legend>
-        <label><input type="radio" name="mode" value="direct" bind:group={mode} /> 直连 DHCP</label>
-        <label><input type="radio" name="mode" value="relay" bind:group={mode} /> 经 DHCP Relay</label>
+        <label><input type="radio" name="mode" value="direct" bind:group={mode} onchange={() => { if (!leaseTouched) leaseSecs = '300' }} /> 直连 DHCP</label>
+        <label><input type="radio" name="mode" value="relay" bind:group={mode} onchange={() => { if (!leaseTouched) leaseSecs = '3600' }} /> 经 DHCP Relay</label>
       </fieldset>
 
       {#if mode === 'direct'}
@@ -136,7 +144,7 @@
         <select id="iface" bind:value={picked} onchange={suggest}>
           <option value="" disabled>请选择实际连接设备的网卡</option>
           {#each addresses as item (item.key)}
-            <option value={item.key}>{item.name} — {item.cidr.addr}/{item.cidr.prefix}</option>
+            <option value={item.key}>{item.name} — {item.cidr.addr}/{item.cidr.prefix}{item.linkLabel ? `（${item.linkLabel}）` : ''}</option>
           {/each}
         </select>
       {:else}
@@ -170,6 +178,15 @@
         <span>→</span>
         <input bind:value={poolEnd} spellcheck="false" placeholder="结束" aria-label="地址池结束" />
       </div>
+
+      <label for="lease-secs">租期</label>
+      <select id="lease-secs" bind:value={leaseSecs} onchange={() => (leaseTouched = true)}>
+        <option value="120">2 分钟（逐台插线换机）</option>
+        <option value="300">5 分钟（现场直连推荐）</option>
+        <option value="1800">30 分钟</option>
+        <option value="3600">1 小时（常规网段）</option>
+        <option value="86400">24 小时</option>
+      </select>
 
       {#if err}<p class="err">{err}</p>{/if}
 

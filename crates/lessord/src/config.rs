@@ -443,6 +443,7 @@ mod tests {
             ipv4: vec![lessor_net::Ipv4Cidr { addr, prefix: 24 }],
             is_loopback: false,
             has_address: true,
+            link_state: lessor_net::LinkState::Up,
         };
         let mut listener = Listener {
             server_ip: addr,

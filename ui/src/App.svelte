@@ -82,6 +82,8 @@
   const statusLabel = $derived(
     { online: '已连接', offline: '连接中断', connecting: '连接中' }[status] ?? status,
   )
+  const hasProbe = $derived(leases.some((l) => l.reachability != null))
+  const onlineLeaseCount = $derived(leases.filter((l) => l.reachability?.online === true).length)
 </script>
 
 <header>
@@ -119,7 +121,9 @@
     <button class:active={tab === t.id} onclick={() => (tab = t.id)}>
       {t.label}
       {#if t.id === 'leases' && leases.length}
-        <span class="count">{leases.length}</span>
+        <span class="count" class:online={hasProbe && onlineLeaseCount > 0}>
+          {hasProbe ? `${onlineLeaseCount}/${leases.length}` : leases.length}
+        </span>
       {/if}
     </button>
   {/each}
@@ -226,5 +230,9 @@
   main {
     padding: 20px;
     max-width: 1400px;
+  }
+  .count.online {
+    background: var(--ok-bg);
+    color: var(--ok);
   }
 </style>
