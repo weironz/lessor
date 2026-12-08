@@ -137,6 +137,19 @@
     return parts.join(' · ')
   }
 
+  function vendorStage(vc) {
+    if (!vc) return null
+    if (vc.startsWith('HTTPClient')) return { label: 'UEFI HTTP Boot', tone: 'accent' }
+    if (vc.startsWith('PXEClient')) return { label: 'UEFI PXE', tone: 'warn' }
+    if (/klibc|initramfs|ipconfig|anaconda|dracut|udhcp/i.test(vc)) {
+      return { label: 'initramfs', tone: 'warn' }
+    }
+    if (/systemd|networkmanager|dhclient|dhcpcd|msft/i.test(vc)) {
+      return { label: 'OS / Live', tone: 'ok' }
+    }
+    return null
+  }
+
   onMount(() => {
     // 打开租约页自动快速探测一次，几百毫秒内标出此刻连在网线另一头的机器。
     if (leases.length > 0) void runProbe()
@@ -212,13 +225,14 @@
             <th>状态</th>
             <th>最近活跃</th>
             <th>剩余</th>
-            <th>设备类型</th>
+            <th>vendorClass</th>
             <th></th>
           </tr>
         </thead>
         <tbody>
           {#each visibleLeases as l (`${l.scopeId}/${l.ip}`)}
             {@const cli = clientDisplay(l)}
+            {@const stage = vendorStage(l.vendorClass)}
             {@const r = l.reachability}
             {@const isOffline = r?.online === false}
             <tr class:online={r?.online === true} class:offline={isOffline}>
@@ -256,8 +270,15 @@
                 {fmtAgo(l.lastSeen, nowSec)}
               </td>
               <td class="mono">{fmtDuration(l.expiresAt - nowSec)}</td>
-              <td class="muted vendor" title={l.vendorClass ?? ''}>
-                {l.vendorClass ?? '—'}
+              <td class="vendor" title={l.vendorClass ?? ''}>
+                {#if stage}
+                  <span class="pill {stage.tone}">{stage.label}</span>
+                {/if}
+                {#if l.vendorClass}
+                  <span class:sub={Boolean(stage)} class="mono vendor-raw muted">{l.vendorClass}</span>
+                {:else}
+                  <span class="muted">—</span>
+                {/if}
               </td>
               <td>
                 <button
@@ -341,8 +362,12 @@
     text-overflow: ellipsis;
   }
   .vendor {
-    max-width: 220px;
+    max-width: 240px;
+  }
+  .vendor-raw {
+    display: block;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

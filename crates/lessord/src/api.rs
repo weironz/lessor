@@ -22,7 +22,7 @@ use tracing::debug;
 
 use crate::config::{DiscoveryMode, DiscoverySettings, Listener};
 use crate::state::{
-    AppState, ConfigChangeError, DiscoveryTargetError, LeaseView, ScopeStatus, now,
+    AppState, ConfigChangeError, DhcpLogEntry, DiscoveryTargetError, LeaseView, ScopeStatus, now,
 };
 use crate::ui::Assets;
 
@@ -32,6 +32,7 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/api/state", get(get_state))
+        .route("/api/logs", get(get_logs))
         .route("/api/leases", get(get_leases).delete(clear_leases))
         .route("/api/leases/probe", post(probe_leases))
         .route("/api/leases/{scope_id}/{ip}", delete(revoke_lease))
@@ -585,6 +586,28 @@ async fn get_state(State(st): State<AppState>) -> Json<StateResponse> {
 
 async fn get_leases(State(st): State<AppState>) -> Json<Vec<LeaseView>> {
     Json(st.lease_views().await)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct LogsQuery {
+    mac: Option<String>,
+    scope_id: Option<u32>,
+    limit: Option<usize>,
+}
+
+async fn get_logs(
+    State(st): State<AppState>,
+    Query(query): Query<LogsQuery>,
+) -> Json<Vec<DhcpLogEntry>> {
+    Json(
+        st.dhcp_logs(
+            query.mac.as_deref(),
+            query.scope_id.map(ScopeId),
+            query.limit,
+        )
+        .await,
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -1655,6 +1678,87 @@ mod tests {
         )
         .await;
         assert_eq!(code, 400);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn logs_endpoint_filters_by_mac_scope_and_limit() {
+        use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode};
+
+        let server_1 = Ipv4Addr::new(10, 8, 0, 1);
+        let mut s1 = lessor_core::Scope::new(1, "s1", Ipv4Addr::new(10, 8, 0, 0), 24);
+        s1.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 8, 0, 10), Ipv4Addr::new(10, 8, 0, 20))
+                .unwrap(),
+        );
+        let server_2 = Ipv4Addr::new(10, 9, 0, 1);
+        let mut s2 = lessor_core::Scope::new(2, "s2", Ipv4Addr::new(10, 9, 0, 0), 24);
+        s2.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 9, 0, 10), Ipv4Addr::new(10, 9, 0, 20))
+                .unwrap(),
+        );
+
+        let state = AppState::new(crate::config::Config {
+            listeners: vec![
+                Listener {
+                    server_ip: server_1,
+                    iface: None,
+                },
+                Listener {
+                    server_ip: server_2,
+                    iface: None,
+                },
+            ],
+            scopes: vec![s1, s2],
+            discovery: Default::default(),
+        });
+
+        let mut d1 = Message::default();
+        d1.set_opcode(Opcode::BootRequest)
+            .set_chaddr(&[0xac, 0x1f, 0x6b, 0, 0, 1]);
+        d1.opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Discover));
+        d1.opts_mut().insert(DhcpOption::ClassIdentifier(
+            b"HTTPClient:Arch:00016:UNDI:003001".to_vec(),
+        ));
+        state.handle_packet(&d1, server_1).await;
+
+        let mut d2 = Message::default();
+        d2.set_opcode(Opcode::BootRequest)
+            .set_chaddr(&[0xac, 0x1f, 0x6b, 0, 0, 2]);
+        d2.opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Discover));
+        state.handle_packet(&d2, server_2).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        let (code, _, body) = http_call(addr, "GET", "/api/logs", None).await;
+        assert_eq!(code, 200);
+        let logs: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(logs.as_array().unwrap().len(), 2);
+        assert_eq!(logs[0]["scopeId"], 2);
+        assert_eq!(logs[1]["messageType"], "OFFER");
+        assert_eq!(logs[1]["mac"], "ac:1f:6b:00:00:01");
+        assert_eq!(logs[1]["vendorClass"], "HTTPClient:Arch:00016:UNDI:003001");
+        assert_eq!(logs[1]["assignedIp"], "10.8.0.10");
+
+        let (code, _, body) =
+            http_call(addr, "GET", "/api/logs?mac=ac:1f:6b:00:00:01&limit=5", None).await;
+        assert_eq!(code, 200);
+        let filtered: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(filtered.as_array().unwrap().len(), 1);
+        assert_eq!(filtered[0]["scopeId"], 1);
+
+        let (code, _, body) = http_call(addr, "GET", "/api/logs?scopeId=2&limit=1", None).await;
+        assert_eq!(code, 200);
+        let by_scope: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(by_scope.as_array().unwrap().len(), 1);
+        assert_eq!(by_scope[0]["mac"], "ac:1f:6b:00:00:02");
 
         server.abort();
     }

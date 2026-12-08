@@ -129,20 +129,35 @@ impl ServerConfig {
     ///    所在的那个**别的**网段，然后因为"请求的地址不属于本子网"被 NAK ——
     ///    一个还在正常工作的客户端会被迫丢掉租约重来。
     /// 3. **收包监听器的本机地址** —— 直连的常规情况。
-    pub fn select_scope(&self, req: &Message, ctx: &RecvCtx) -> Result<&Scope, DropReason> {
-        let key = if !req.giaddr().is_unspecified() {
+    fn scope_key(req: &Message, ctx: &RecvCtx) -> Ipv4Addr {
+        if !req.giaddr().is_unspecified() {
             req.giaddr()
         } else if !req.ciaddr().is_unspecified() {
             req.ciaddr()
         } else {
             ctx.server_ip
-        };
+        }
+    }
+
+    pub fn select_scope(&self, req: &Message, ctx: &RecvCtx) -> Result<&Scope, DropReason> {
+        let key = Self::scope_key(req, ctx);
         let matched: Vec<&Scope> = self.scopes.iter().filter(|s| s.contains(key)).collect();
         match matched.iter().find(|s| s.enabled) {
             Some(s) => Ok(s),
             None if matched.is_empty() => Err(DropReason::NoMatchingScope),
             None => Err(DropReason::ScopeDisabled),
         }
+    }
+
+    /// 返回报文落入的作用域 ID（优先启用作用域，若均被禁用则回退到首个网段匹配的作用域），用于日志过滤。
+    pub fn matching_scope_id(&self, req: &Message, ctx: &RecvCtx) -> Option<ScopeId> {
+        let key = Self::scope_key(req, ctx);
+        self.scopes
+            .iter()
+            .filter(|s| s.contains(key))
+            .find(|s| s.enabled)
+            .or_else(|| self.scopes.iter().find(|s| s.contains(key)))
+            .map(|s| s.id)
     }
 }
 
@@ -168,6 +183,28 @@ fn hardware_mac(msg: &Message, client: &ClientId) -> Option<MacAddr> {
             ClientId::Mac(m) if !m.is_zero() => Some(*m),
             _ => None,
         })
+}
+
+/// 公开给上层日志记录的硬件 MAC 提取入口。
+pub fn hardware_mac_of(msg: &Message) -> Option<MacAddr> {
+    client_id_of(msg)
+        .and_then(|c| hardware_mac(msg, &c))
+        .or_else(|| MacAddr::from_slice(msg.chaddr()).filter(|m| !m.is_zero()))
+}
+
+/// 提取请求报文中携带的 option 61 原始十六进制串（若存在且非空）。
+pub fn option_61_hex(msg: &Message) -> Option<String> {
+    use std::fmt::Write;
+    match msg.opts().get(OptionCode::ClientIdentifier) {
+        Some(DhcpOption::ClientIdentifier(raw)) if !raw.is_empty() => {
+            let mut out = String::with_capacity(raw.len() * 2);
+            for b in raw {
+                let _ = write!(out, "{b:02x}");
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 fn requested_ip(msg: &Message) -> Option<Ipv4Addr> {

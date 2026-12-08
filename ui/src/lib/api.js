@@ -23,6 +23,15 @@ export const getState = () => json('/api/state')
 export const getLeases = () => json('/api/leases')
 export const getInterfaces = () => json('/api/interfaces')
 
+export const getLogs = ({ mac, scopeId, limit } = {}) => {
+  const query = new URLSearchParams()
+  if (mac) query.set('mac', mac)
+  if (scopeId !== undefined && scopeId !== null) query.set('scopeId', scopeId)
+  if (limit !== undefined && limit !== null) query.set('limit', limit)
+  const suffix = query.size ? `?${query}` : ''
+  return json(`/api/logs${suffix}`)
+}
+
 export const revokeLease = (scopeId, ip) =>
   json(`/api/leases/${scopeId}/${ip}`, { method: 'DELETE' })
 

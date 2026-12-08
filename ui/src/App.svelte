@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte'
-  import { connectEvents, getLeases, getState, fmtDuration } from './lib/api.js'
+  import { connectEvents, getLeases, getLogs, getState, fmtDuration } from './lib/api.js'
   import Scopes from './lib/Scopes.svelte'
   import Leases from './lib/Leases.svelte'
   import Events from './lib/Events.svelte'
@@ -51,6 +51,28 @@
 
   onMount(() => {
     refresh()
+    getLogs({ limit: 100 })
+      .then((entries) => {
+        const seen = new Set(
+          packets.map((p) => `${p.at}|${p.client}|${p.request}|${p.result}|${p.ip ?? ''}`),
+        )
+        const hist = entries
+          .map((e) => ({
+            kind: 'packet',
+            at: e.at,
+            client: e.mac ?? e.clientId,
+            request: e.request,
+            result: e.result,
+            ip: e.assignedIp,
+            detail: e.reason ?? (e.matchedReservation ? '命中静态保留' : undefined),
+            vendorClass: e.vendorClass,
+          }))
+          .filter(
+            (p) => !seen.has(`${p.at}|${p.client}|${p.request}|${p.result}|${p.ip ?? ''}`),
+          )
+        packets = [...packets, ...hist].slice(0, 300)
+      })
+      .catch(() => {})
     // 状态里的容量和运行时长不会通过事件推送，定时兜一下
     const tick = setInterval(refresh, 10_000)
     const stop = connectEvents({

@@ -1,7 +1,7 @@
 //! 共享状态与事件流。
 
 use lessor_core::store::StoreError;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,6 +45,36 @@ pub struct PacketEvent {
     /// 要地址还是系统装好了在要地址"的时候。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vendor_class: Option<String>,
+}
+
+/// 内存环形缓冲中保留的最大结构化 DHCP 事务日志条数。
+const DHCP_LOG_CAPACITY: usize = 2000;
+
+/// 结构化 DHCP 事务日志（供 `GET /api/logs` 查询）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DhcpLogEntry {
+    pub at: UnixTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<ScopeId>,
+    /// 客户端请求类型：DISCOVER / REQUEST / DECLINE / RELEASE / INFORM
+    pub request: String,
+    /// 服务端处理结果：OFFER / ACK / NAK / DROP / HANDLED
+    pub result: &'static str,
+    /// 报文类型摘要（应答类为 OFFER/ACK/NAK，否则为请求类型）
+    pub message_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac: Option<lessor_core::MacAddr>,
+    pub client_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opt61: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assigned_ip: Option<Ipv4Addr>,
+    pub matched_reservation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -462,6 +492,8 @@ pub struct AppState {
     pub occupied: crate::conflict::Occupied,
     /// 已知租约的最近一次在线探测结果。单独加锁，探测绝不阻塞 DHCP 握手。
     lease_probes: Arc<RwLock<HashMap<(ScopeId, Ipv4Addr), LeaseReachability>>>,
+    /// 结构化 DHCP 事务环形缓冲（最新记录在队尾）。
+    logs: Arc<RwLock<VecDeque<DhcpLogEntry>>>,
     /// 防抖代际号：短时间内连续 ACK（如同一台 B200 的 BMC + HMC 同时拿地址）
     /// 合并成一轮探测。
     probe_gen: Arc<std::sync::atomic::AtomicU64>,
@@ -635,6 +667,7 @@ impl AppState {
             bound_listeners: Arc::default(),
             occupied,
             lease_probes: Arc::new(RwLock::new(HashMap::new())),
+            logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
             probe_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             auto_probe: false,
             capture: None,
@@ -780,6 +813,7 @@ impl AppState {
         let ctx = lessor_core::RecvCtx { now: at, server_ip };
         // 拆开借用：配置只读、存储可写，两者是 Inner 的不同字段
         let Inner { server, store, .. } = &mut *g;
+        let matched_scope_id = server.matching_scope_id(req, &ctx);
         let outcome = lessor_core::handle(server, store, req, ctx);
         drop(g);
 
@@ -808,58 +842,95 @@ impl AppState {
 
         let request = request_label(req);
         let client = client_label(req);
+        let mac = lessor_core::server::hardware_mac_of(req);
+        let opt61 = lessor_core::server::option_61_hex(req);
         let vendor_class = lessor_core::server::vendor_class(req);
 
-        let ev = match &outcome {
+        let (matched_reservation, ev) = match &outcome {
             Outcome::Reply(r) => {
                 let kind = reply_label(&r.msg);
+                let matched_reservation = matches!(r.alloc_source, Some(AllocSource::Reservation));
+                (
+                    matched_reservation,
+                    PacketEvent {
+                        at,
+                        client,
+                        request,
+                        result: kind,
+                        scope_id: Some(r.scope_id),
+                        ip: (!r.msg.yiaddr().is_unspecified()).then(|| r.msg.yiaddr()),
+                        // NAK 用拒绝原因，其余用地址是怎么选出来的
+                        detail: reject_reason(&r.msg)
+                            .or_else(|| r.alloc_source.map(|s| alloc_source_text(s).to_owned())),
+                        vendor_class,
+                    },
+                )
+            }
+            Outcome::Handled(note) => (
+                false,
                 PacketEvent {
                     at,
                     client,
                     request,
-                    result: kind,
-                    scope_id: Some(r.scope_id),
-                    ip: (!r.msg.yiaddr().is_unspecified()).then(|| r.msg.yiaddr()),
-                    // NAK 用拒绝原因，其余用地址是怎么选出来的
-                    detail: reject_reason(&r.msg)
-                        .or_else(|| r.alloc_source.map(|s| alloc_source_text(s).to_owned())),
+                    result: "HANDLED",
+                    scope_id: matched_scope_id,
+                    ip: None,
+                    detail: Some((*note).to_owned()),
                     vendor_class,
-                }
-            }
-            Outcome::Handled(note) => PacketEvent {
-                at,
-                client,
-                request,
-                result: "HANDLED",
-                scope_id: None,
-                ip: None,
-                detail: Some((*note).to_owned()),
-                vendor_class,
-            },
-            Outcome::Drop(r) => PacketEvent {
-                at,
-                client,
-                request,
-                result: "DROP",
-                scope_id: None,
-                ip: None,
-                // 池满时多半是因为一批地址被静态占用挡住了 —— 把占用者
-                // 说出来，否则界面上只有"地址池已耗尽"，没法排查
-                detail: Some(match r {
-                    DropReason::PoolExhausted => {
-                        let blocked = self.occupied.blocked_summary();
-                        if blocked.is_empty() {
-                            drop_reason_text(*r).to_owned()
-                        } else {
-                            format!("{}（{blocked}）", drop_reason_text(*r))
+                },
+            ),
+            Outcome::Drop(r) => (
+                false,
+                PacketEvent {
+                    at,
+                    client,
+                    request,
+                    result: "DROP",
+                    scope_id: matched_scope_id,
+                    ip: None,
+                    // 池满时多半是因为一批地址被静态占用挡住了 —— 把占用者
+                    // 说出来，否则界面上只有"地址池已耗尽"，没法排查
+                    detail: Some(match r {
+                        DropReason::PoolExhausted => {
+                            let blocked = self.occupied.blocked_summary();
+                            if blocked.is_empty() {
+                                drop_reason_text(*r).to_owned()
+                            } else {
+                                format!("{}（{blocked}）", drop_reason_text(*r))
+                            }
                         }
-                    }
-                    _ => drop_reason_text(*r).to_owned(),
-                }),
-                // 没应答的时候最需要知道是什么设备 —— 那正是要排查的那一台
-                vendor_class,
-            },
+                        _ => drop_reason_text(*r).to_owned(),
+                    }),
+                    // 没应答的时候最需要知道是什么设备 —— 那正是要排查的那一台
+                    vendor_class,
+                },
+            ),
         };
+
+        let log_entry = DhcpLogEntry {
+            at,
+            scope_id: ev.scope_id,
+            request: ev.request.clone(),
+            result: ev.result,
+            message_type: match ev.result {
+                "OFFER" | "ACK" | "NAK" => ev.result.to_owned(),
+                _ => ev.request.clone(),
+            },
+            mac,
+            client_id: ev.client.clone(),
+            opt61,
+            vendor_class: ev.vendor_class.clone(),
+            assigned_ip: ev.ip,
+            matched_reservation,
+            reason: ev.detail.clone(),
+        };
+        {
+            let mut logs = self.logs.write().await;
+            if logs.len() >= DHCP_LOG_CAPACITY {
+                logs.pop_front();
+            }
+            logs.push_back(log_entry);
+        }
 
         let ack_target = match &outcome {
             Outcome::Reply(r)
@@ -921,6 +992,45 @@ impl AppState {
     pub async fn leases(&self) -> Vec<Lease> {
         let g = self.inner.read().await;
         g.store.all()
+    }
+
+    /// 按最近时间倒序读取结构化 DHCP 事务日志，支持按 MAC、作用域与条数过滤。
+    pub async fn dhcp_logs(
+        &self,
+        mac: Option<&str>,
+        scope_id: Option<ScopeId>,
+        limit: Option<usize>,
+    ) -> Vec<DhcpLogEntry> {
+        let max_items = limit.unwrap_or(200).min(DHCP_LOG_CAPACITY);
+        if max_items == 0 {
+            return Vec::new();
+        }
+        let mac_filter = mac.map(str::trim).filter(|s| !s.is_empty());
+        let parsed_mac = mac_filter.and_then(|s| s.parse::<lessor_core::MacAddr>().ok());
+        let mac_sub = mac_filter.map(|s| s.to_ascii_lowercase());
+
+        let logs = self.logs.read().await;
+        logs.iter()
+            .rev()
+            .filter(|entry| scope_id.is_none_or(|want| entry.scope_id == Some(want)))
+            .filter(|entry| match (parsed_mac, mac_sub.as_deref()) {
+                (Some(want), _) => {
+                    entry.mac == Some(want)
+                        || entry.client_id.eq_ignore_ascii_case(&want.to_string())
+                }
+                (None, Some(sub)) => {
+                    entry.mac.is_some_and(|m| m.to_string().contains(sub))
+                        || entry.client_id.to_ascii_lowercase().contains(sub)
+                        || entry
+                            .opt61
+                            .as_deref()
+                            .is_some_and(|o| o.to_ascii_lowercase().contains(sub))
+                }
+                (None, None) => true,
+            })
+            .take(max_items)
+            .cloned()
+            .collect()
     }
 
     /// 返回附带实时在线状态的租约视图，供管理界面和探测接口使用。
@@ -2413,5 +2523,156 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ConfigChangeError::Invalid(_)));
+    }
+
+    #[tokio::test]
+    async fn dhcp_logs_record_transactions_filter_and_ring_buffer_cap() {
+        use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode};
+
+        let server_1 = Ipv4Addr::new(10, 2, 10, 1);
+        let mut scope_1 = lessor_core::Scope::new(1, "s1", Ipv4Addr::new(10, 2, 10, 0), 24);
+        scope_1.boot_policy = lessor_core::BootPolicy::HttpOnly;
+        scope_1.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 2, 10, 10), Ipv4Addr::new(10, 2, 10, 50))
+                .unwrap(),
+        );
+        scope_1.reservations.push(lessor_core::Reservation {
+            client: lessor_core::ClientId::Mac(lessor_core::MacAddr([0xac, 0x1f, 0x6b, 0, 0, 1])),
+            ip: Ipv4Addr::new(10, 2, 10, 88),
+            hostname: Some("b200-01".into()),
+            boot: None,
+        });
+
+        let server_2 = Ipv4Addr::new(10, 2, 20, 1);
+        let mut scope_2 = lessor_core::Scope::new(2, "s2", Ipv4Addr::new(10, 2, 20, 0), 24);
+        scope_2.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 2, 20, 10), Ipv4Addr::new(10, 2, 20, 50))
+                .unwrap(),
+        );
+
+        let state = AppState::new(Config {
+            listeners: vec![
+                Listener {
+                    server_ip: server_1,
+                    iface: None,
+                },
+                Listener {
+                    server_ip: server_2,
+                    iface: None,
+                },
+            ],
+            scopes: vec![scope_1, scope_2],
+            discovery: DiscoverySettings::default(),
+        });
+
+        // 1. Scope 1: HTTPClient DISCOVER（命中 MAC 保留） + Option 61 REQUEST/ACK
+        let mut discover = Message::default();
+        discover
+            .set_opcode(Opcode::BootRequest)
+            .set_chaddr(&[0xac, 0x1f, 0x6b, 0, 0, 1]);
+        discover
+            .opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Discover));
+        discover.opts_mut().insert(DhcpOption::ClassIdentifier(
+            b"HTTPClient:Arch:00016:UNDI:003001".to_vec(),
+        ));
+        state.handle_packet(&discover, server_1).await;
+
+        let mut request = Message::default();
+        request
+            .set_opcode(Opcode::BootRequest)
+            .set_chaddr(&[0xac, 0x1f, 0x6b, 0, 0, 1]);
+        request
+            .opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Request));
+        request
+            .opts_mut()
+            .insert(DhcpOption::RequestedIpAddress(Ipv4Addr::new(10, 2, 10, 88)));
+        request
+            .opts_mut()
+            .insert(DhcpOption::ServerIdentifier(server_1));
+        request
+            .opts_mut()
+            .insert(DhcpOption::ClientIdentifier(vec![0xff, 0x00, 0x01, 0x02]));
+        request
+            .opts_mut()
+            .insert(DhcpOption::ClassIdentifier(b"systemd-networkd".to_vec()));
+        state.handle_packet(&request, server_1).await;
+
+        // 2. Scope 1: PXEClient 被 HttpOnly 拦截
+        let mut pxe_drop = Message::default();
+        pxe_drop
+            .set_opcode(Opcode::BootRequest)
+            .set_chaddr(&[0xac, 0x1f, 0x6b, 0, 0, 2]);
+        pxe_drop
+            .opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Discover));
+        pxe_drop.opts_mut().insert(DhcpOption::ClassIdentifier(
+            b"PXEClient:Arch:00007:UNDI:003016".to_vec(),
+        ));
+        state.handle_packet(&pxe_drop, server_1).await;
+
+        // 3. Scope 2: NAK（请求非法地址）
+        let mut nak = Message::default();
+        nak.set_opcode(Opcode::BootRequest)
+            .set_chaddr(&[0xaa, 0xbb, 0xcc, 0, 0, 9]);
+        nak.opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Request));
+        nak.opts_mut()
+            .insert(DhcpOption::RequestedIpAddress(Ipv4Addr::new(10, 9, 9, 9)));
+        nak.opts_mut()
+            .insert(DhcpOption::ServerIdentifier(server_2));
+        state.handle_packet(&nak, server_2).await;
+
+        let all = state.dhcp_logs(None, None, None).await;
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].message_type, "NAK");
+        assert_eq!(all[0].scope_id, Some(ScopeId(2)));
+        assert_eq!(all[1].result, "DROP");
+        assert_eq!(all[1].message_type, "DISCOVER");
+        assert!(all[1].reason.is_some());
+        assert_eq!(all[2].message_type, "ACK");
+        assert_eq!(all[2].assigned_ip, Some(Ipv4Addr::new(10, 2, 10, 88)));
+        assert!(all[2].matched_reservation);
+        assert_eq!(all[2].opt61.as_deref(), Some("ff000102"));
+        assert_eq!(all[2].vendor_class.as_deref(), Some("systemd-networkd"));
+        assert_eq!(all[3].message_type, "OFFER");
+        assert_eq!(
+            all[3].mac,
+            Some(lessor_core::MacAddr([0xac, 0x1f, 0x6b, 0, 0, 1]))
+        );
+
+        let by_mac = state.dhcp_logs(Some("ac:1f:6b:00:00:01"), None, None).await;
+        assert_eq!(by_mac.len(), 2);
+        let by_opt61 = state.dhcp_logs(Some("ff000102"), None, None).await;
+        assert_eq!(by_opt61.len(), 1);
+        let by_scope = state.dhcp_logs(None, Some(ScopeId(2)), None).await;
+        assert_eq!(by_scope.len(), 1);
+        let limited = state.dhcp_logs(None, None, Some(2)).await;
+        assert_eq!(limited.len(), 2);
+
+        // 4. 环形缓冲上限验证：再灌入 DHCP_LOG_CAPACITY + 5 条报文，总量固定为 DHCP_LOG_CAPACITY
+        for i in 0..(DHCP_LOG_CAPACITY + 5) {
+            let mut drop_msg = Message::default();
+            drop_msg.set_opcode(Opcode::BootRequest).set_chaddr(&[
+                0xde,
+                0xad,
+                0xbe,
+                0xef,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ]);
+            drop_msg
+                .opts_mut()
+                .insert(DhcpOption::MessageType(MessageType::Discover));
+            drop_msg.opts_mut().insert(DhcpOption::ClassIdentifier(
+                b"PXEClient:Arch:00007:UNDI:003016".to_vec(),
+            ));
+            state.handle_packet(&drop_msg, server_1).await;
+        }
+        let capped = state
+            .dhcp_logs(None, None, Some(DHCP_LOG_CAPACITY + 50))
+            .await;
+        assert_eq!(capped.len(), DHCP_LOG_CAPACITY);
     }
 }
