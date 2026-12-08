@@ -70,6 +70,37 @@ pub fn router(state: AppState) -> Router {
         // 前端资源打包在二进制里，任何未匹配的路径都交给它 ——
         // 这样单页应用的前端路由才不会 404
         .fallback(serve_ui)
+        // 所有 /api/*（及 /readyz）的 JSON 响应显式附带 charset=utf-8，
+        // 避免 Windows PowerShell 5.1 等旧客户端按 ISO-8859-1 解析中文导致乱码
+        .layer(axum::middleware::from_fn(ensure_json_utf8))
+}
+
+async fn ensure_json_utf8(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let path = req.uri().path();
+    let is_api_or_ready = path == "/api" || path.starts_with("/api/") || path == "/readyz";
+    let mut res = next.run(req).await;
+    if is_api_or_ready
+        && let Some(ct) = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+        && ct
+            .split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        && !ct.to_ascii_lowercase().contains("charset=")
+    {
+        if ct.trim().eq_ignore_ascii_case("application/json") {
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+        } else if let Ok(val) = axum::http::HeaderValue::from_str(&format!("{ct}; charset=utf-8")) {
+            res.headers_mut().insert(header::CONTENT_TYPE, val);
+        }
+    }
+    res
 }
 
 async fn healthz() -> &'static str {
@@ -1760,6 +1791,121 @@ mod tests {
         assert_eq!(by_scope.as_array().unwrap().len(), 1);
         assert_eq!(by_scope[0]["mac"], "ac:1f:6b:00:00:02");
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn api_json_responses_include_utf8_charset() {
+        let mut scope = lessor_core::Scope::new(1, "以太网", Ipv4Addr::new(10, 12, 0, 0), 24);
+        scope.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 12, 0, 10), Ipv4Addr::new(10, 12, 0, 20))
+                .unwrap(),
+        );
+        scope.reservations.push(lessor_core::Reservation {
+            client: lessor_core::ClientId::Mac(lessor_core::MacAddr([0xac, 0x1f, 0x6b, 0, 0, 1])),
+            ip: Ipv4Addr::new(10, 12, 0, 50),
+            hostname: Some("中文主机".into()),
+            boot: None,
+        });
+        let state = AppState::new(crate::config::Config {
+            listeners: Vec::new(),
+            scopes: vec![scope],
+            discovery: Default::default(),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        for path in [
+            "/api/state",
+            "/api/scopes",
+            "/api/scopes/1",
+            "/api/scopes/1/reservations",
+            "/api/scopes/1/boot/http-url",
+            "/api/logs",
+            "/api/interfaces",
+            "/api/nonexistent",
+            "/api",
+        ] {
+            let (code, headers, body) = http_call(addr, "GET", path, None).await;
+            assert!(
+                code == 200
+                    || (path.starts_with("/api/nonexistent") || path == "/api") && code == 404,
+                "{path} 返回了意外状态码 {code}"
+            );
+            assert_eq!(
+                headers.get("content-type").map(String::as_str),
+                Some("application/json; charset=utf-8"),
+                "{path} 必须附带 application/json; charset=utf-8"
+            );
+            if path == "/api/scopes" || path == "/api/scopes/1" || path == "/api/state" {
+                assert!(body.contains("以太网"), "{path} 响应应完整保留中文名称");
+            }
+            if path == "/api/scopes/1/reservations" {
+                assert!(body.contains("中文主机"));
+            }
+        }
+
+        // CAS 冲突错误也应包含 charset=utf-8
+        let (code, headers, _) = http_call(
+            addr,
+            "PATCH",
+            "/api/scopes/1/boot/http-url",
+            Some(r#"{"httpUrl":"http://10.12.0.1/boot.iso","expected":"http://stale"}"#),
+        )
+        .await;
+        assert_eq!(code, 409);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json; charset=utf-8")
+        );
+
+        // /healthz 不应被改写为 application/json
+        let (code, headers, body) = http_call(addr, "GET", "/healthz", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(body, "ok");
+        assert!(
+            !headers
+                .get("content-type")
+                .is_some_and(|v| v.contains("application/json"))
+        );
+
+        // 带 token 的写操作未鉴权返回 401 JSON，也应包含 charset=utf-8
+        let mut authed_scope =
+            lessor_core::Scope::new(1, "以太网", Ipv4Addr::new(10, 12, 0, 0), 24);
+        authed_scope.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 12, 0, 10), Ipv4Addr::new(10, 12, 0, 20))
+                .unwrap(),
+        );
+        let authed_state = AppState::new(crate::config::Config {
+            listeners: Vec::new(),
+            scopes: vec![authed_scope],
+            discovery: Default::default(),
+        })
+        .with_token(Some("secret".into()));
+        let auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_addr = auth_listener.local_addr().unwrap();
+        let auth_server = tokio::spawn(async move {
+            let _ = axum::serve(auth_listener, router(authed_state)).await;
+        });
+
+        let (code, headers, _) = http_call(
+            auth_addr,
+            "POST",
+            "/api/scopes/1/reservations",
+            Some(r#"{"client":"ac:1f:6b:00:00:09","ip":"10.12.0.51"}"#),
+        )
+        .await;
+        assert_eq!(code, 401);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json; charset=utf-8")
+        );
+
+        auth_server.abort();
         server.abort();
     }
 }
