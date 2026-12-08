@@ -1468,3 +1468,44 @@ fn reservation_boot_override_can_replace_http_url_or_disable_boot_for_mac() {
     assert!(r8.msg.siaddr().is_unspecified());
     assert!(r8.msg.fname_str().is_none());
 }
+
+#[test]
+fn reservations_outside_pool_and_pool_isolation_work_together() {
+    // 动态池仅 192.168.88.10-.11，同时静态保留覆盖池外 .50 与池内 .10
+    let mut s = lab_scope();
+    s.pools = vec![Range::new(ip(10), ip(11)).unwrap()];
+    s.reservations = vec![
+        Reservation {
+            client: ClientId::Mac(MacAddr(mac(1))),
+            ip: ip(50), // 动态池之外的合法子网 IP
+            hostname: Some("out-of-pool".into()),
+            boot: None,
+        },
+        Reservation {
+            client: ClientId::Mac(MacAddr(mac(2))),
+            ip: ip(10), // 落在动态池内的保留 IP
+            hostname: Some("in-pool".into()),
+            boot: None,
+        },
+    ];
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    // 1. 保留在池外的机器 1 拿到 .50
+    let o1 = handle(&c, &mut t, &req(MessageType::Discover, 1), ctx(10));
+    assert_eq!(o1.reply().unwrap().msg.yiaddr(), ip(50));
+
+    // 2. 未保留的机器 3 必须跳过池内保留 .10，且只能拿到唯一空闲的 .11
+    let mut d3 = req(MessageType::Discover, 3);
+    d3.opts_mut().insert(DhcpOption::RequestedIpAddress(ip(10)));
+    let o3 = handle(&c, &mut t, &d3, ctx(11));
+    assert_eq!(o3.reply().unwrap().msg.yiaddr(), ip(11));
+
+    // 3. 若未保留机器 4 请求池外保留 .50，必须被忽略并耗尽池（绝不发保留 IP）
+    let mut d4 = req(MessageType::Discover, 4);
+    d4.opts_mut().insert(DhcpOption::RequestedIpAddress(ip(50)));
+    assert_eq!(
+        handle(&c, &mut t, &d4, ctx(12)).drop_reason(),
+        Some(DropReason::PoolExhausted)
+    );
+}

@@ -16,9 +16,9 @@
   let relayRouter = $state('')
   let poolStart = $state('')
   let poolEnd = $state('')
-  // 直连默认短租期（5 分钟），逐台插线换机时不易积压旧租约；Relay 默认 1 小时。
-  let leaseSecs = $state('300')
-  let leaseTouched = $state(false)
+  // 默认 1 小时（3600 秒）：18+ GiB 镜像千兆多台并发拉取时，initramfs 阶段无续租进程，
+  // 短租期（如 300s）容易中途过期；需要逐台快速插线定位时可在下拉中手动切短租期。
+  let leaseSecs = $state('3600')
   let busy = $state(false)
   let err = $state(null)
 
@@ -135,8 +135,8 @@
     {:else}
       <fieldset class="mode">
         <legend>服务方式</legend>
-        <label><input type="radio" name="mode" value="direct" bind:group={mode} onchange={() => { if (!leaseTouched) leaseSecs = '300' }} /> 直连 DHCP</label>
-        <label><input type="radio" name="mode" value="relay" bind:group={mode} onchange={() => { if (!leaseTouched) leaseSecs = '3600' }} /> 经 DHCP Relay</label>
+        <label><input type="radio" name="mode" value="direct" bind:group={mode} /> 直连 DHCP</label>
+        <label><input type="radio" name="mode" value="relay" bind:group={mode} /> 经 DHCP Relay</label>
       </fieldset>
 
       {#if mode === 'direct'}
@@ -180,13 +180,24 @@
       </div>
 
       <label for="lease-secs">租期</label>
-      <select id="lease-secs" bind:value={leaseSecs} onchange={() => (leaseTouched = true)}>
-        <option value="120">2 分钟（逐台插线换机）</option>
-        <option value="300">5 分钟（现场直连推荐）</option>
-        <option value="1800">30 分钟</option>
-        <option value="3600">1 小时（常规网段）</option>
-        <option value="86400">24 小时</option>
+      <select id="lease-secs" bind:value={leaseSecs}>
+        <option value="120">2 分钟（仅逐台快速插线定位）</option>
+        <option value="300">5 分钟（仅单机定位，不适合拉大镜像）</option>
+        <option value="1800">30 分钟（轻量 PXE / 小镜像）</option>
+        <option value="3600">1 小时（常规与装机推荐）</option>
+        <option value="7200">2 小时（18+ GiB 大镜像并发装机推荐）</option>
+        <option value="14400">4 小时（大规模并发装机）</option>
+        <option value="86400">24 小时（常驻网段）</option>
       </select>
+      {#if Number(leaseSecs) < 1800}
+        <p class="lease-tip warn">
+          当前租期不足 30 分钟：Ubuntu Live / initramfs 阶段无后台续租进程，千兆并发拉取 18+ GiB 大镜像容易中途过期，装机场景建议设为 1 小时以上。
+        </p>
+      {:else}
+        <p class="lease-tip">
+          装机提示：多台千兆并发拉取 18+ GiB 大镜像建议选用 1–4 小时租期，覆盖 initramfs 全程。
+        </p>
+      {/if}
 
       {#if err}<p class="err">{err}</p>{/if}
 
@@ -228,5 +239,13 @@
   button.cancel { margin-top: 8px; color: var(--ink); background: transparent; border-color: var(--line); }
   .hint { margin: 14px 0 0; font-size: 12.5px; color: var(--muted); }
   .relay-hint { margin: -2px 0 14px; }
+  .lease-tip { margin: -8px 0 14px; font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .lease-tip.warn {
+    padding: 7px 10px;
+    color: #8a5a00;
+    background: var(--warn-bg);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+  }
   .err { margin: 0 0 14px; font-size: 13px; color: #b3452f; }
 </style>

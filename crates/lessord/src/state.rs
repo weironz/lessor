@@ -1785,6 +1785,46 @@ impl AppState {
         Ok(dropped)
     }
 
+    async fn ensure_reservation_ip_usable(
+        g: &Inner,
+        id: ScopeId,
+        client: &lessor_core::ClientId,
+        ip: Ipv4Addr,
+    ) -> Result<(), ConfigChangeError> {
+        let Some(scope) = g.server.scope(id) else {
+            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
+        };
+        if !scope.via_relay
+            && g.listeners
+                .iter()
+                .any(|l| scope.contains(l.server_ip) && l.server_ip == ip)
+        {
+            return Err(ConfigChangeError::Invalid(vec![format!(
+                "静态保留不能使用服务端监听地址 {ip}"
+            )]));
+        }
+        let held = g
+            .store
+            .try_get_by_ip(id, ip)
+            .map_err(|_| ConfigChangeError::Invalid(vec!["租约库不可读，请稍后重试".to_owned()]))?;
+        let at = now();
+        if let Some(lease) = held {
+            let same_mac = match (client, lease.hardware_mac()) {
+                (lessor_core::ClientId::Mac(m), Some(hw)) => *m == hw,
+                _ => false,
+            };
+            if !lease.is_expired(at)
+                && (lease.state == lessor_core::LeaseState::Declined
+                    || (lease.is_active(at) && &lease.client != client && !same_mac))
+            {
+                return Err(ConfigChangeError::Invalid(vec![format!(
+                    "{ip} 已被占用或正在冲突隔离，请等待释放或到期后再设置保留"
+                )]));
+            }
+        }
+        Ok(())
+    }
+
     /// 加一条静态保留。现场把 BMC 钉死到规划地址就靠它。
     pub async fn add_reservation(
         &self,
@@ -1793,26 +1833,7 @@ impl AppState {
     ) -> Result<(), ConfigChangeError> {
         r.boot = r.boot.filter(|b| !b.is_empty());
         let mut g = self.inner.write().await;
-        let held = g
-            .store
-            .try_get_by_ip(id, r.ip)
-            .map_err(|_| ConfigChangeError::Invalid(vec!["租约库不可读，请稍后重试".to_owned()]))?;
-        let at = now();
-        if let Some(lease) = held {
-            let same_mac = match (&r.client, lease.hardware_mac()) {
-                (lessor_core::ClientId::Mac(m), Some(hw)) => *m == hw,
-                _ => false,
-            };
-            if !lease.is_expired(at)
-                && (lease.state == lessor_core::LeaseState::Declined
-                    || (lease.is_active(at) && lease.client != r.client && !same_mac))
-            {
-                return Err(ConfigChangeError::Invalid(vec![format!(
-                    "{} 已被占用或正在冲突隔离，请等待释放或到期后再设置保留",
-                    r.ip
-                )]));
-            }
-        }
+        Self::ensure_reservation_ip_usable(&g, id, &r.client, r.ip).await?;
         let mut next = g.config();
         let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
             return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
@@ -1844,24 +1865,7 @@ impl AppState {
     ) -> Result<(), ConfigChangeError> {
         let mut g = self.inner.write().await;
         if let Some(new_ip) = patch.ip {
-            let held = g.store.try_get_by_ip(id, new_ip).map_err(|_| {
-                ConfigChangeError::Invalid(vec!["租约库不可读，请稍后重试".to_owned()])
-            })?;
-            let at = now();
-            if let Some(lease) = held {
-                let same_mac = match (client, lease.hardware_mac()) {
-                    (lessor_core::ClientId::Mac(m), Some(hw)) => *m == hw,
-                    _ => false,
-                };
-                if !lease.is_expired(at)
-                    && (lease.state == lessor_core::LeaseState::Declined
-                        || (lease.is_active(at) && &lease.client != client && !same_mac))
-                {
-                    return Err(ConfigChangeError::Invalid(vec![format!(
-                        "{new_ip} 已被占用或正在冲突隔离，请等待释放或到期后再设置保留"
-                    )]));
-                }
-            }
+            Self::ensure_reservation_ip_usable(&g, id, client, new_ip).await?;
         }
 
         let mut next = g.config();
@@ -2362,5 +2366,52 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_reservation_allows_out_of_pool_host_and_rejects_server_ip() {
+        let server_ip = Ipv4Addr::new(10, 2, 10, 1);
+        let mut scope = lessor_core::Scope::new(1, "direct", Ipv4Addr::new(10, 2, 10, 0), 24);
+        scope.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 2, 10, 10), Ipv4Addr::new(10, 2, 10, 20))
+                .unwrap(),
+        );
+        let state = AppState::new(Config {
+            listeners: vec![Listener {
+                server_ip,
+                iface: None,
+            }],
+            scopes: vec![scope],
+            discovery: DiscoverySettings::default(),
+        });
+
+        // 池外合法主机 .50 允许
+        state
+            .add_reservation(
+                ScopeId(1),
+                lessor_core::Reservation {
+                    client: lessor_core::ClientId::Mac(lessor_core::MacAddr([1; 6])),
+                    ip: Ipv4Addr::new(10, 2, 10, 50),
+                    hostname: None,
+                    boot: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 服务端监听地址 .1 拒绝
+        let err = state
+            .add_reservation(
+                ScopeId(1),
+                lessor_core::Reservation {
+                    client: lessor_core::ClientId::Mac(lessor_core::MacAddr([2; 6])),
+                    ip: server_ip,
+                    hostname: None,
+                    boot: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ConfigChangeError::Invalid(_)));
     }
 }

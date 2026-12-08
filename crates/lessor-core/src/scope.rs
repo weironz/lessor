@@ -265,6 +265,12 @@ pub enum ScopeError {
         subnet: Ipv4Addr,
         prefix: u8,
     },
+    #[error("保留地址 {ip} 不能是子网 {subnet}/{prefix} 的网络或广播地址")]
+    ReservationInvalidHost {
+        ip: Ipv4Addr,
+        subnet: Ipv4Addr,
+        prefix: u8,
+    },
     #[error("保留地址 {ip} 被 {count} 个客户端同时占用")]
     DuplicateReservation { ip: Ipv4Addr, count: usize },
     #[error("网关 {gw} 不在子网 {subnet}/{prefix} 内")]
@@ -396,9 +402,17 @@ impl Scope {
 
     /// 启动/改配置时值得告警但不拦下来的引导配置风险。
     pub fn boot_warnings(&self) -> Vec<String> {
-        self.boot
+        let mut out = self
+            .boot
             .as_ref()
-            .map_or_else(Vec::new, BootConfig::warnings)
+            .map_or_else(Vec::new, BootConfig::warnings);
+        if self.boot.is_some() && self.lease_secs < 1800 {
+            out.push(format!(
+                "作用域 {} 当前租期仅 {}s：并发拉取 18+ GiB 大镜像时 initramfs 阶段无续租进程，建议设为 3600s 以上",
+                self.name, self.lease_secs
+            ));
+        }
+        out
     }
 
     pub fn netmask(&self) -> Ipv4Addr {
@@ -420,6 +434,16 @@ impl Scope {
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
         let mask = u32::from(self.netmask());
         u32::from(ip) & mask == u32::from(self.subnet) & mask
+    }
+
+    /// 该地址是否是本作用域内合法的单播主机地址（在子网内，且非网络/广播地址）。
+    pub fn is_valid_host(&self, ip: Ipv4Addr) -> bool {
+        self.contains(ip) && (self.prefix >= 31 || (ip != self.subnet && ip != self.broadcast()))
+    }
+
+    /// 该地址是否已登记为静态保留地址。
+    pub fn is_reserved_ip(&self, ip: Ipv4Addr) -> bool {
+        self.reservations.iter().any(|r| r.ip == ip)
     }
 
     /// 该地址是否可被动态分配（在某个池内、且不在排除区间内）。
@@ -523,6 +547,12 @@ impl Scope {
         for r in &self.reservations {
             if !self.contains(r.ip) {
                 errs.push(ScopeError::ReservationOutsideSubnet {
+                    ip: r.ip,
+                    subnet: self.subnet,
+                    prefix: self.prefix,
+                });
+            } else if !self.is_valid_host(r.ip) {
+                errs.push(ScopeError::ReservationInvalidHost {
                     ip: r.ip,
                     subnet: self.subnet,
                     prefix: self.prefix,
@@ -810,5 +840,59 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ScopeError::EmptyReservationIdentifiers))
         );
+    }
+
+    #[test]
+    fn reservation_allows_valid_subnet_ips_outside_pool_and_rejects_network_broadcast() {
+        let mut s = scope24(); // pool: .10-.20
+        // 池外合法主机地址 .50 允许保留
+        s.reservations.push(Reservation {
+            client: ClientId::Mac(MacAddr([1; 6])),
+            ip: ip(192, 168, 88, 50),
+            hostname: None,
+            boot: None,
+        });
+        assert_eq!(s.validate(), vec![]);
+        assert!(s.is_reserved_ip(ip(192, 168, 88, 50)));
+        assert!(!s.is_poolable(ip(192, 168, 88, 50)));
+
+        // 子网外、网络地址、广播地址均拦截
+        s.reservations.push(Reservation {
+            client: ClientId::Mac(MacAddr([2; 6])),
+            ip: ip(192, 168, 88, 0),
+            hostname: None,
+            boot: None,
+        });
+        s.reservations.push(Reservation {
+            client: ClientId::Mac(MacAddr([3; 6])),
+            ip: ip(192, 168, 88, 255),
+            hostname: None,
+            boot: None,
+        });
+        let errs = s.validate();
+        assert_eq!(
+            errs.iter()
+                .filter(|e| matches!(e, ScopeError::ReservationInvalidHost { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn boot_warnings_flag_short_lease_for_large_images() {
+        let mut s = scope24();
+        s.lease_secs = 300;
+        s.boot = Some(BootConfig {
+            http_url: Some("http://192.168.88.1/boot.efi".into()),
+            ..Default::default()
+        });
+        assert!(
+            s.boot_warnings()
+                .iter()
+                .any(|w| w.contains("300s") && w.contains("3600s"))
+        );
+
+        s.lease_secs = 3600;
+        assert!(s.boot_warnings().is_empty());
     }
 }

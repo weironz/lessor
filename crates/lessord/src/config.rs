@@ -233,16 +233,26 @@ impl Config {
             }
         }
 
-        // 监听地址是 DHCP server identifier，绝不能同时出现在可分配池中。
+        // 监听地址是 DHCP server identifier，绝不能同时出现在可分配池或静态保留中。
         // 否则客户端拿到它后会触发 ARP 冲突，Windows 会把本机地址标成
         // Duplicate，服务端随即失去正常通信能力。
         for l in &self.listeners {
-            for s in self.scopes.iter().filter(|s| s.contains(l.server_ip)) {
+            for s in self
+                .scopes
+                .iter()
+                .filter(|s| !s.via_relay && s.contains(l.server_ip))
+            {
                 let in_pool = s.pools.iter().any(|r| r.contains(l.server_ip));
                 let excluded = s.exclusions.iter().any(|r| r.contains(l.server_ip));
                 if in_pool && !excluded {
                     problems.push(format!(
                         "作用域 {} 的地址池包含监听地址 {} —— 请把它排除或改用其他地址池",
+                        s.name, l.server_ip
+                    ));
+                }
+                if s.is_reserved_ip(l.server_ip) {
+                    problems.push(format!(
+                        "作用域 {} 的静态保留不能使用服务端监听地址 {}",
                         s.name, l.server_ip
                     ));
                 }
@@ -611,5 +621,26 @@ mod tests {
             discovery: DiscoverySettings::default(),
         };
         assert!(c.check().is_ok(), "零作用域是合法状态，不是配置错误");
+    }
+
+    #[test]
+    fn reservation_on_listener_ip_is_rejected_while_out_of_pool_host_is_allowed() {
+        let mut c = quick();
+        c.scopes[0].reservations.push(Reservation {
+            client: lessor_core::ClientId::Mac(lessor_core::MacAddr([1; 6])),
+            ip: ip(192, 168, 88, 50), // 池 .10-.20 之外
+            hostname: None,
+            boot: None,
+        });
+        assert!(c.check().is_ok());
+
+        c.scopes[0].reservations.push(Reservation {
+            client: lessor_core::ClientId::Mac(lessor_core::MacAddr([2; 6])),
+            ip: ip(192, 168, 88, 1), // listener server_ip
+            hostname: None,
+            boot: None,
+        });
+        let err = c.check().unwrap_err().to_string();
+        assert!(err.contains("监听地址"), "实际: {err}");
     }
 }

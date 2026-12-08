@@ -1,5 +1,5 @@
 <script>
-  import { deleteScope, getInterfaces, patchScope } from './api.js'
+  import { deleteScope, fmtDuration, getInterfaces, patchScope } from './api.js'
   import Reservations from './Reservations.svelte'
   import NewScope from './NewScope.svelte'
 
@@ -135,18 +135,21 @@
     const poolEnd = draft.poolEnd.trim()
     const router = draft.router.trim()
     const leaseSecs = Number(draft.leaseSecs)
-    if (!name || !poolStart || !poolEnd || !Number.isInteger(leaseSecs) || leaseSecs < 30) {
-      err = '名称、完整地址池和不少于 30 秒的租期为必填项'
+    const allowEmptyPool = !poolStart && !poolEnd && !s.poolStart && !s.poolEnd && s.reservations > 0
+    if (!name || (!allowEmptyPool && (!poolStart || !poolEnd)) || !Number.isInteger(leaseSecs) || leaseSecs < 30) {
+      err = '名称、完整地址池（或仅静态保留作用域）和不少于 30 秒的租期为必填项'
       return
     }
     const body = {
       name,
-      poolStart,
-      poolEnd,
       // 显式 null 是清空网关；后端用双层 Option 区分它与“不修改”。
       router: router || null,
       leaseSecs,
       bootPolicy: draft.bootPolicy,
+    }
+    if (!allowEmptyPool) {
+      body.poolStart = poolStart
+      body.poolEnd = poolEnd
     }
     if (!s.viaRelay && draft.serverKey) {
       const [addr, prefixText] = draft.serverKey.split('/')
@@ -215,6 +218,8 @@
           <dd class="mono">{s.poolStart && s.poolEnd ? `${s.poolStart} – ${s.poolEnd}` : '仅静态保留'}</dd>
           <dt>网关</dt>
           <dd class="mono">{s.router ?? '—'}</dd>
+          <dt>租期</dt>
+          <dd class="mono">{fmtDuration(s.leaseSecs)}</dd>
           <dt>网络引导</dt>
           <dd class="mono boot" title={bootSummary(s.boot)}>{bootSummary(s.boot)}</dd>
           {#if s.bootPolicy && s.bootPolicy !== 'all'}
@@ -226,6 +231,12 @@
         {#if !s.viaRelay && s.listenerPresent === false}
           <p class="stale">
             监听地址已不在本机。请点下方“编辑”直接切换本机网卡地址，或停用此作用域。
+          </p>
+        {/if}
+
+        {#if s.enabled && s.boot && s.leaseSecs < 1800}
+          <p class="stale">
+            当前租期仅 {fmtDuration(s.leaseSecs)}。HTTP Boot / initramfs 阶段无后台续租进程，18+ GiB 大镜像并发拉取易中途过期，建议调至 3600 秒以上。
           </p>
         {/if}
 
@@ -283,6 +294,21 @@
               <label>网关<input bind:value={draft.router} placeholder="可留空" spellcheck="false" /></label>
               <label>租期（秒）<input bind:value={draft.leaseSecs} inputmode="numeric" spellcheck="false" /></label>
             </div>
+            <div class="lease-presets">
+              <span class="muted">常用租期：</span>
+              {#each [[300, '5分'], [3600, '1时(推荐)'], [7200, '2时(大镜像)'], [14400, '4时']] as [secs, label] (secs)}
+                <button
+                  type="button"
+                  class="chip"
+                  onclick={() => (draft.leaseSecs = String(secs))}
+                >{label}</button>
+              {/each}
+            </div>
+            {#if Number(draft.leaseSecs) > 0 && Number(draft.leaseSecs) < 1800}
+              <p class="hint warn-text">
+                提示：短于 30 分钟的租期在 18+ GiB 大镜像千兆并发装机（initramfs 无续租）时容易过期，建议 ≥ 3600 秒。
+              </p>
+            {/if}
             <label>
               引导策略
               <select bind:value={draft.bootPolicy}>
@@ -443,7 +469,14 @@
     border: 1px solid var(--line); border-radius: 4px;
   }
   .edit-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .lease-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -2px 0 8px; font-size: 11.5px; }
+  .editor .chip {
+    padding: 2px 7px; font-size: 11px; color: var(--ink);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 4px; cursor: pointer;
+  }
+  .editor .chip:hover { border-color: var(--accent); color: var(--accent); }
   .editor .hint { margin: 2px 0 10px; font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+  .editor .warn-text { color: #8a5a00; }
   .editor button {
     padding: 6px 10px; font: inherit; font-size: 12.5px; color: #fff;
     background: var(--accent); border: 1px solid var(--accent); border-radius: 4px; cursor: pointer;

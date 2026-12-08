@@ -153,7 +153,7 @@
       </button>
     </div>
     <p class="hint">
-      发 DUID 而非 MAC 的客户端（如 systemd-networkd）用 <code>opt61:</code> 或 <code>id:</code> 前缀加十六进制。
+      发 DUID 而非 MAC 的客户端（如 systemd-networkd）用 <code>opt61:</code> 或 <code>id:</code> 前缀加十六进制。静态保留 IP 可设在动态池范围之外（只要在作用域子网内且合法），动态分配会自动避开所有保留 IP。
     </p>
   </form>
 </div>
