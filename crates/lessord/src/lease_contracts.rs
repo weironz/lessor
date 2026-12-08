@@ -341,3 +341,66 @@ async fn adding_a_conflicting_reservation_preserves_the_config_and_lease() {
         );
     }
 }
+
+#[test]
+fn both_backends_support_mac_reservation_fallback_and_same_mac_takeover() {
+    both_backends(|store| {
+        let mut cfg = config();
+        let res_ip = ip(12);
+        let hw = mac(1);
+
+        // 先按裸 MAC 拿到动态池 .10
+        bind(&cfg, store);
+        assert_eq!(store.get_by_ip(SCOPE, ip(10)).unwrap().mac, Some(hw));
+
+        // 再配置静态保留 .12 并让同一硬件 MAC 切换为 RFC 4361 DUID 来请求
+        cfg.scopes[0].reservations.push(Reservation {
+            client: ClientId::Mac(hw),
+            ip: res_ip,
+            hostname: Some("b200".into()),
+        });
+        let duid = vec![0xff, 0x01, 0x02, 0x03, 0x04];
+        let mut disc = packet(MessageType::Discover, 1, None);
+        disc.opts_mut()
+            .insert(DhcpOption::ClientIdentifier(duid.clone()));
+        let offer_out = handle(&cfg, store, &disc, ctx(20));
+        let offer = offer_out.reply().unwrap();
+        assert_eq!(offer.msg.yiaddr(), res_ip);
+        assert!(store.get_by_ip(SCOPE, ip(10)).is_some());
+
+        let mut req = packet(MessageType::Request, 1, Some(res_ip));
+        req.opts_mut()
+            .insert(DhcpOption::ClientIdentifier(duid.clone()));
+        let ack_out = handle(&cfg, store, &req, ctx(21));
+        let ack = ack_out.reply().unwrap();
+        assert_eq!(ack.msg.opts().msg_type(), Some(MessageType::Ack));
+        assert!(store.get_by_ip(SCOPE, ip(10)).is_none(), "旧动态租约应回收");
+        let after = store.get_by_ip(SCOPE, res_ip).unwrap();
+        assert_eq!(after.client, ClientId::Opt61(duid.clone()));
+        assert_eq!(after.mac, Some(hw));
+
+        // 同一 MAC 再次切换回裸 MAC（例如下次重启回到 UEFI），仍平滑接管保留 IP
+        let back_disc = packet(MessageType::Discover, 1, None);
+        assert_eq!(
+            handle(&cfg, store, &back_disc, ctx(30))
+                .reply()
+                .unwrap()
+                .msg
+                .yiaddr(),
+            res_ip
+        );
+        assert_eq!(
+            store.get_by_ip(SCOPE, res_ip).unwrap().state,
+            LeaseState::Bound
+        );
+        let back_req = packet(MessageType::Request, 1, Some(res_ip));
+        let back_ack_out = handle(&cfg, store, &back_req, ctx(31));
+        let back_ack = back_ack_out.reply().unwrap();
+        assert_eq!(back_ack.msg.opts().msg_type(), Some(MessageType::Ack));
+        assert_eq!(store.all().len(), 1);
+        assert_eq!(
+            store.get_by_ip(SCOPE, res_ip).unwrap().client,
+            ClientId::Mac(hw)
+        );
+    });
+}

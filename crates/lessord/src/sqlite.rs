@@ -85,6 +85,17 @@ impl SqliteStore {
             conn.execute("ALTER TABLE leases ADD COLUMN mac TEXT", [])
                 .context("升级租约表结构（添加 mac 列）失败")?;
         }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS leases_by_mac ON leases (scope_id, mac)",
+            [],
+        )
+        .context("创建 leases_by_mac 索引失败")?;
+        conn.execute(
+            "UPDATE leases SET mac = client
+             WHERE mac IS NULL AND client NOT LIKE 'id:%' AND client NOT LIKE 'opt61:%'",
+            [],
+        )
+        .context("回填历史租约 MAC 失败")?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -202,6 +213,119 @@ fn parse_state(s: &str) -> LeaseState {
     }
 }
 
+impl SqliteStore {
+    fn claim_inner(
+        &mut self,
+        lease: Lease,
+        now: UnixTime,
+        takeover_mac: Option<MacAddr>,
+    ) -> Result<bool, StoreError> {
+        let client = client_text(&lease.client);
+        let mac = lease.mac.map(|m| m.to_string());
+        let mac_filter = takeover_mac.filter(|m| !m.is_zero()).map(|m| m.to_string());
+        let ip_str = lease.ip.to_string();
+        let conn = self.lock();
+        let result = conn.execute(
+            "INSERT INTO leases
+                 (scope_id, ip, client, mac, state, expires_at, hostname, vendor_class, created_at, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (scope_id, ip) DO UPDATE SET
+                 client = excluded.client,
+                 mac = excluded.mac,
+                 state = excluded.state,
+                 expires_at = excluded.expires_at,
+                 hostname = excluded.hostname,
+                 vendor_class = excluded.vendor_class,
+                 created_at = excluded.created_at,
+                 last_seen = excluded.last_seen
+             WHERE leases.expires_at <= ?11
+                OR (leases.state != 'declined'
+                    AND (leases.client = excluded.client
+                         OR (?12 IS NOT NULL AND (leases.mac = ?12 OR leases.client = ?12)))
+                    AND NOT (leases.state = 'bound' AND excluded.state = 'offered'))",
+            params![
+                lease.scope_id.0 as i64,
+                ip_str,
+                client,
+                mac,
+                state_text(lease.state),
+                lease.expires_at as i64,
+                lease.hostname,
+                lease.vendor_class,
+                lease.created_at as i64,
+                lease.last_seen as i64,
+                now as i64,
+                mac_filter,
+            ],
+        );
+        self.write_failed
+            .store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
+        let changed = result.map_err(|error| {
+            tracing::error!(%error, "写入租约失败");
+            StoreError
+        })?;
+        if changed == 0 {
+            if lease.state != LeaseState::Offered {
+                return Ok(false);
+            }
+            // 重发 DISCOVER 时保留原 ACK 的整条记录。一次 UPDATE 未改动也可能
+            // 是地址被别的客户端持有，只有这里确认原绑定后才可以重发 OFFER。
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM leases WHERE scope_id = ?1 AND ip = ?2
+                         AND state = 'bound' AND expires_at > ?4
+                         AND (client = ?3 OR (?5 IS NOT NULL AND (mac = ?5 OR client = ?5))))",
+                    params![
+                        lease.scope_id.0 as i64,
+                        ip_str,
+                        client,
+                        now as i64,
+                        mac_filter,
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(|error| {
+                    tracing::error!(%error, "确认已有绑定失败");
+                    StoreError
+                })?;
+            if !exists {
+                return Ok(false);
+            }
+        }
+
+        let delete_res = if lease.state == LeaseState::Bound {
+            conn.execute(
+                "DELETE FROM leases
+                 WHERE scope_id = ?1 AND ip != ?2 AND state != 'declined'
+                   AND (client = ?3 OR (?4 IS NOT NULL AND (mac = ?4 OR client = ?4)))",
+                params![lease.scope_id.0 as i64, ip_str, client, mac_filter],
+            )
+        } else {
+            conn.execute(
+                "DELETE FROM leases
+                 WHERE scope_id = ?1 AND ip != ?2 AND state != 'declined'
+                   AND (state != 'bound' OR expires_at <= ?5)
+                   AND (client = ?3 OR (?4 IS NOT NULL AND (mac = ?4 OR client = ?4)))",
+                params![
+                    lease.scope_id.0 as i64,
+                    ip_str,
+                    client,
+                    mac_filter,
+                    now as i64,
+                ],
+            )
+        };
+        if let Err(error) = delete_res {
+            self.write_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::error!(%error, "清理同客户端旧租约失败");
+            return Err(StoreError);
+        }
+
+        Ok(true)
+    }
+}
+
 impl LeaseStore for SqliteStore {
     fn get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
         self.try_get_by_ip(scope, ip).ok().flatten()
@@ -279,65 +403,16 @@ impl LeaseStore for SqliteStore {
     /// 或它已经过期且不在 DECLINE 隔离期内，才允许覆盖。判断与写入在
     /// 同一条语句里，两个实例并发执行时由数据库串行化，不会同时成功。
     fn try_claim(&mut self, lease: Lease, now: UnixTime) -> Result<bool, StoreError> {
-        let client = client_text(&lease.client);
-        let mac = lease.mac.map(|m| m.to_string());
-        let conn = self.lock();
-        let result = conn.execute(
-                "INSERT INTO leases
-                     (scope_id, ip, client, mac, state, expires_at, hostname, vendor_class, created_at, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT (scope_id, ip) DO UPDATE SET
-                     client = excluded.client,
-                     mac = excluded.mac,
-                     state = excluded.state,
-                     expires_at = excluded.expires_at,
-                     hostname = excluded.hostname,
-                     vendor_class = excluded.vendor_class,
-                     created_at = excluded.created_at,
-                     last_seen = excluded.last_seen
-                 WHERE leases.expires_at <= ?11
-                    OR (leases.client = excluded.client AND leases.state != 'declined'
-                        AND NOT (leases.state = 'bound' AND excluded.state = 'offered'))",
-                params![
-                    lease.scope_id.0 as i64,
-                    lease.ip.to_string(),
-                    client,
-                    mac,
-                    state_text(lease.state),
-                    lease.expires_at as i64,
-                    lease.hostname,
-                    lease.vendor_class,
-                    lease.created_at as i64,
-                    lease.last_seen as i64,
-                    now as i64,
-                ],
-            );
-        self.write_failed
-            .store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
-        let changed = result.map_err(|error| {
-            tracing::error!(%error, "写入租约失败");
-            StoreError
-        })?;
-        if changed != 0 || lease.state != LeaseState::Offered {
-            return Ok(changed != 0);
-        }
-        // 重发 DISCOVER 时保留原 ACK 的整条记录。一次 UPDATE 未改动也可能
-        // 是地址被别的客户端持有，只有这里确认原绑定后才可以重发 OFFER。
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM leases WHERE scope_id = ?1 AND ip = ?2
-                 AND client = ?3 AND state = 'bound' AND expires_at > ?4)",
-            params![
-                lease.scope_id.0 as i64,
-                lease.ip.to_string(),
-                client,
-                now as i64
-            ],
-            |row| row.get(0),
-        )
-        .map_err(|error| {
-            tracing::error!(%error, "确认已有绑定失败");
-            StoreError
-        })
+        self.claim_inner(lease, now, None)
+    }
+
+    fn try_claim_for_reservation(
+        &mut self,
+        lease: Lease,
+        now: UnixTime,
+        takeover_mac: Option<MacAddr>,
+    ) -> Result<bool, StoreError> {
+        self.claim_inner(lease, now, takeover_mac)
     }
 
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {

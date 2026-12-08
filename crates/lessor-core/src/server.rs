@@ -437,6 +437,7 @@ fn on_discover<S: LeaseStore + ?Sized>(
         scope,
         store,
         client,
+        mac,
         AddressRequest::Discover(requested_ip(req)),
         ctx.now,
         |ip| Lease {
@@ -533,8 +534,18 @@ fn on_request<S: LeaseStore + ?Sized>(
         Ok(lease) => lease,
         Err(_) => return Outcome::Drop(DropReason::StorageUnavailable),
     };
-    let created_at = existing.as_ref().map_or(ctx.now, |l| l.created_at);
-    let mac = hardware_mac(req, client).or_else(|| existing.and_then(|l| l.mac));
+    let mac = hardware_mac(req, client).or_else(|| existing.as_ref().and_then(|l| l.mac));
+    let created_at = if let Some(l) = existing.as_ref() {
+        l.created_at
+    } else if let (Some(res), Some(hw)) = (scope.reservation_for(client, mac), mac) {
+        match store.try_get_by_ip(scope.id, res.ip) {
+            Ok(Some(l)) if !l.is_expired(ctx.now) && l.hardware_mac() == Some(hw) => l.created_at,
+            Ok(_) => ctx.now,
+            Err(_) => return Outcome::Drop(DropReason::StorageUnavailable),
+        }
+    } else {
+        ctx.now
+    };
 
     let hostname = hostname(req);
     let vendor_class = vendor_class(req);
@@ -542,6 +553,7 @@ fn on_request<S: LeaseStore + ?Sized>(
         scope,
         store,
         client,
+        mac,
         AddressRequest::Request(claimed),
         ctx.now,
         |ip| Lease {

@@ -11,7 +11,9 @@ pub mod store;
 
 pub use addr::{ClientId, MacAddr, ParseMacError, Range};
 pub use lease::{Lease, LeaseState, UnixTime};
-pub use scope::{BootClient, BootConfig, Reservation, Scope, ScopeError, ScopeId};
+pub use scope::{
+    BootClient, BootConfig, Reservation, ReservationIdentifier, Scope, ScopeError, ScopeId,
+};
 pub use server::{
     DropReason, Outcome, RecvCtx, Reply, ReplyDest, ServerConfig, boot_client_of, handle,
 };

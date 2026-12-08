@@ -81,6 +81,14 @@ impl Lease {
             .as_deref()
             .is_some_and(|v| v.starts_with("PXEClient"))
     }
+
+    /// 有效的客户端硬件 MAC（优先读 `mac` 字段，缺省时从以太网类 `client` 推导）。
+    pub fn hardware_mac(&self) -> Option<MacAddr> {
+        self.mac.filter(|m| !m.is_zero()).or(match self.client {
+            ClientId::Mac(m) if !m.is_zero() => Some(m),
+            _ => None,
+        })
+    }
 }
 
 #[cfg(test)]

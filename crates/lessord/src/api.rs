@@ -170,6 +170,8 @@ struct NewScope {
     /// 网络引导（PXE / iPXE / UEFI HTTP Boot）。不给则只发地址。
     #[serde(default)]
     boot: Option<lessor_core::BootConfig>,
+    #[serde(default)]
+    reservation_identifiers: Option<Vec<lessor_core::ReservationIdentifier>>,
 }
 
 async fn post_scope(State(state): State<AppState>, Json(req): Json<NewScope>) -> Response {
@@ -217,6 +219,9 @@ async fn post_scope(State(state): State<AppState>, Json(req): Json<NewScope>) ->
     scope.dns = req.dns;
     scope.via_relay = req.via_relay;
     scope.boot = req.boot.filter(|b| !b.is_empty());
+    if let Some(ids) = req.reservation_identifiers {
+        scope.reservation_identifiers = ids;
+    }
     if let Some(secs) = req.lease_secs {
         scope.lease_secs = secs;
         scope.offer_secs = 30.min(secs);
@@ -244,6 +249,7 @@ struct ScopePatchReq {
     router: Option<Option<Ipv4Addr>>,
     dns: Option<Vec<Ipv4Addr>>,
     lease_secs: Option<u32>,
+    reservation_identifiers: Option<Vec<lessor_core::ReservationIdentifier>>,
     /// 网络引导参数。显式传 null 可以整块清掉。
     #[serde(default, deserialize_with = "double_option")]
     boot: Option<Option<lessor_core::BootConfig>>,
@@ -281,6 +287,7 @@ async fn patch_scope(
         router: req.router,
         dns: req.dns,
         lease_secs: req.lease_secs,
+        reservation_identifiers: req.reservation_identifiers,
         boot: req.boot,
     };
     match state.patch_scope(ScopeId(id), patch).await {
@@ -1101,6 +1108,7 @@ mod tests {
                 router: None,
                 dns: None,
                 lease_secs: None,
+                reservation_identifiers: None,
                 boot: None,
             })
         };
@@ -1119,6 +1127,7 @@ mod tests {
                     lease_secs: None,
                     via_relay: true,
                     boot: None,
+                    reservation_identifiers: None,
                 }),
             )
             .await,

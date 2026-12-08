@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::addr::{ClientId, Range};
+use crate::addr::{ClientId, MacAddr, Range};
 
 /// 作用域的稳定标识。名字可以改，租约引用的是这个。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
@@ -15,6 +15,26 @@ impl fmt::Display for ScopeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "scope#{}", self.0)
     }
+}
+
+/// 静态保留匹配客户端标识的优先级（参考 ISC Kea `host-reservation-identifiers`）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum ReservationIdentifier {
+    #[serde(rename = "client-id")]
+    ClientId,
+    #[serde(rename = "hw-address")]
+    HwAddress,
+}
+
+pub fn default_reservation_identifiers() -> Vec<ReservationIdentifier> {
+    vec![
+        ReservationIdentifier::ClientId,
+        ReservationIdentifier::HwAddress,
+    ]
+}
+
+fn is_default_reservation_identifiers(ids: &[ReservationIdentifier]) -> bool {
+    ids == default_reservation_identifiers()
 }
 
 /// 静态保留：把某个客户端固定绑到某个地址。
@@ -185,6 +205,8 @@ pub enum ScopeError {
     OfferLongerThanLease { offer: u32, lease: u32 },
     #[error("作用域没有任何可分配地址")]
     NoUsableAddresses,
+    #[error("静态保留匹配标识不能为空（至少包含 client-id 或 hw-address）")]
+    EmptyReservationIdentifiers,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -203,6 +225,12 @@ pub struct Scope {
     /// 从池中剔除的区间（比如中间几个地址留给交换机）
     pub exclusions: Vec<Range>,
     pub reservations: Vec<Reservation>,
+    /// 静态保留匹配客户端时的标识与优先级（默认先匹配 `client-id`，未命中时回退 `hw-address`）。
+    #[serde(
+        default = "default_reservation_identifiers",
+        skip_serializing_if = "is_default_reservation_identifiers"
+    )]
+    pub reservation_identifiers: Vec<ReservationIdentifier>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub router: Option<Ipv4Addr>,
     #[serde(default)]
@@ -245,6 +273,7 @@ impl Scope {
             pools: Vec::new(),
             exclusions: Vec::new(),
             reservations: Vec::new(),
+            reservation_identifiers: default_reservation_identifiers(),
             router: None,
             dns: Vec::new(),
             domain: None,
@@ -315,15 +344,44 @@ impl Scope {
             && ip != self.broadcast()
     }
 
-    pub fn reservation_for(&self, client: &ClientId) -> Option<&Reservation> {
-        self.reservations.iter().find(|r| &r.client == client)
+    pub fn reservation_for(&self, client: &ClientId, mac: Option<MacAddr>) -> Option<&Reservation> {
+        let hw = mac.filter(|m| !m.is_zero()).or(match client {
+            ClientId::Mac(m) if !m.is_zero() => Some(*m),
+            _ => None,
+        });
+        for kind in &self.reservation_identifiers {
+            match kind {
+                ReservationIdentifier::ClientId => {
+                    if let Some(r) = self.reservations.iter().find(|r| &r.client == client) {
+                        return Some(r);
+                    }
+                }
+                ReservationIdentifier::HwAddress => {
+                    if let Some(m) = hw
+                        && let Some(r) = self
+                            .reservations
+                            .iter()
+                            .find(|r| r.client == ClientId::Mac(m))
+                    {
+                        return Some(r);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// 该地址是否被某个静态保留占着（用于避免动态分配踩到保留地址）。
-    pub fn is_reserved_for_other(&self, ip: Ipv4Addr, client: &ClientId) -> bool {
+    pub fn is_reserved_for_other(
+        &self,
+        ip: Ipv4Addr,
+        client: &ClientId,
+        mac: Option<MacAddr>,
+    ) -> bool {
+        let mine = self.reservation_for(client, mac);
         self.reservations
             .iter()
-            .any(|r| r.ip == ip && &r.client != client)
+            .any(|r| r.ip == ip && mine.is_none_or(|m| m.client != r.client))
     }
 
     /// 按顺序遍历所有可分配地址。
@@ -419,6 +477,10 @@ impl Scope {
         // 保留地址不占池子，所以只有池为空且没有保留时才算完全不可用
         if self.capacity() == 0 && self.reservations.is_empty() {
             errs.push(ScopeError::NoUsableAddresses);
+        }
+
+        if self.reservation_identifiers.is_empty() {
+            errs.push(ScopeError::EmptyReservationIdentifiers);
         }
 
         errs
@@ -602,5 +664,59 @@ mod tests {
         s.router = Some(ip(172, 16, 0, 1));
         s.lease_secs = 0;
         assert!(s.validate().len() >= 3, "应一次列全，而不是报一个停一个");
+    }
+
+    #[test]
+    fn reservation_matches_client_id_then_falls_back_to_hw_address() {
+        let mac = MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        let opt61 = ClientId::Opt61(vec![0xff, 1, 2, 3, 4]);
+        let mut s = scope24();
+        s.reservations.push(Reservation {
+            client: ClientId::Mac(mac),
+            ip: ip(192, 168, 88, 50),
+            hostname: Some("hgx-01".into()),
+        });
+
+        // 1. 默认配置 ["client-id", "hw-address"]：opt61 未命中时回退按 MAC 匹配
+        assert_eq!(
+            s.reservation_for(&opt61, Some(mac)).map(|r| r.ip),
+            Some(ip(192, 168, 88, 50))
+        );
+        assert!(!s.is_reserved_for_other(ip(192, 168, 88, 50), &opt61, Some(mac)));
+
+        // 2. 同时存在 opt61 与 mac 两条保留时，按配置优先级先命中 client-id
+        s.reservations.push(Reservation {
+            client: opt61.clone(),
+            ip: ip(192, 168, 88, 60),
+            hostname: None,
+        });
+        assert_eq!(
+            s.reservation_for(&opt61, Some(mac)).map(|r| r.ip),
+            Some(ip(192, 168, 88, 60))
+        );
+
+        // 3. 调整为 ["hw-address", "client-id"] 则先命中 mac
+        s.reservation_identifiers = vec![
+            ReservationIdentifier::HwAddress,
+            ReservationIdentifier::ClientId,
+        ];
+        assert_eq!(
+            s.reservation_for(&opt61, Some(mac)).map(|r| r.ip),
+            Some(ip(192, 168, 88, 50))
+        );
+
+        // 4. 仅 ["client-id"] 时禁用 MAC 回退
+        s.reservations.pop();
+        s.reservation_identifiers = vec![ReservationIdentifier::ClientId];
+        assert_eq!(s.reservation_for(&opt61, Some(mac)), None);
+        assert!(s.is_reserved_for_other(ip(192, 168, 88, 50), &opt61, Some(mac)));
+
+        // 5. 空列表被校验拦截
+        s.reservation_identifiers.clear();
+        assert!(
+            s.validate()
+                .iter()
+                .any(|e| matches!(e, ScopeError::EmptyReservationIdentifiers))
+        );
     }
 }

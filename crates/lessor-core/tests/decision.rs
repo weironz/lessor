@@ -1161,3 +1161,181 @@ fn option_61_duid_lease_still_preserves_hardware_mac() {
     assert_eq!(lease.client, ClientId::Opt61(duid));
     assert_eq!(lease.mac, Some(MacAddr(mac(7))));
 }
+
+#[test]
+fn uefi_to_ubuntu_duid_transition_hits_mac_reservation_and_takes_over_smoothly() {
+    // 复现 B200 装机完整链路：UEFI HTTPClient（无 opt61）→ Linux ipconfig（无 opt61）
+    // → Ubuntu systemd-networkd（RFC 4361 DUID opt61），同一 MAC 平滑复用保留 IP。
+    let mut s = lab_scope();
+    let res_ip = ip(12);
+    s.reservations.push(Reservation {
+        client: ClientId::Mac(MacAddr(mac(7))),
+        ip: res_ip,
+        hostname: Some("b200-01".into()),
+    });
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    // 阶段 1：UEFI HTTPClient 拿到保留 IP
+    let mut d1 = http_boot_req(MessageType::Discover, 7);
+    assert_eq!(
+        handle(&c, &mut t, &d1, ctx(100))
+            .reply()
+            .unwrap()
+            .msg
+            .yiaddr(),
+        res_ip
+    );
+    let r1 = request_selecting(7, res_ip, SERVER);
+    assert_eq!(
+        msg_type(&handle(&c, &mut t, &r1, ctx(101)).reply().unwrap().msg),
+        MessageType::Ack
+    );
+    assert_eq!(t.get_by_ip(SID, res_ip).unwrap().created_at, 100);
+
+    // 阶段 2：Ubuntu systemd-networkd 带同一 chaddr + RFC 4361 DUID 发 DISCOVER
+    let duid = vec![
+        0xff, 0x2d, 0x1a, 0xa1, 0x33, 0x00, 0x02, 0x00, 0x00, 0xab, 0x11,
+    ];
+    d1 = req(MessageType::Discover, 7);
+    d1.opts_mut()
+        .insert(DhcpOption::ClientIdentifier(duid.clone()));
+    let offer_out = handle(&c, &mut t, &d1, ctx(200));
+    let offer = offer_out.reply().unwrap();
+    assert_eq!(
+        offer.msg.yiaddr(),
+        res_ip,
+        "DUID 应通过 MAC 回退命中静态保留"
+    );
+    assert_eq!(
+        t.get_by_ip(SID, res_ip).unwrap().state,
+        LeaseState::Bound,
+        "DISCOVER 不应把原 Bound 降级为短超时 Offered"
+    );
+
+    // REQUEST 确认后由新 ClientId 平滑接管，且只保留一条租约、沿用原 created_at
+    let mut r2 = req(MessageType::Request, 7);
+    r2.opts_mut()
+        .insert(DhcpOption::ClientIdentifier(duid.clone()));
+    r2.opts_mut().insert(DhcpOption::RequestedIpAddress(res_ip));
+    r2.opts_mut().insert(DhcpOption::ServerIdentifier(SERVER));
+    let ack_out = handle(&c, &mut t, &r2, ctx(201));
+    let ack = ack_out.reply().unwrap();
+    assert_eq!(msg_type(&ack.msg), MessageType::Ack);
+    assert_eq!(ack.msg.yiaddr(), res_ip);
+
+    let all = t.all();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].client, ClientId::Opt61(duid));
+    assert_eq!(all[0].mac, Some(MacAddr(mac(7))));
+    assert_eq!(all[0].created_at, 100);
+}
+
+#[test]
+fn reservation_takeover_reclaims_prior_dynamic_lease_of_same_mac() {
+    // 若同一 MAC 之前因未命中保留先拿过动态池 IP，切换后命中保留时必须回收旧租约。
+    let mut s = lab_scope();
+    let c_no_res = ServerConfig::new(vec![s.clone()]);
+    let mut t = MemoryStore::new();
+
+    // 先以裸 MAC 拿到动态池 .10
+    handle(&c_no_res, &mut t, &req(MessageType::Discover, 7), ctx(10));
+    handle(
+        &c_no_res,
+        &mut t,
+        &request_selecting(7, ip(10), SERVER),
+        ctx(11),
+    );
+    assert_eq!(t.get_by_ip(SID, ip(10)).unwrap().mac, Some(MacAddr(mac(7))));
+
+    // 配置 MAC 静态保留 .12 后，同一网卡改用 opt61 DUID 来请求
+    s.reservations.push(Reservation {
+        client: ClientId::Mac(MacAddr(mac(7))),
+        ip: ip(12),
+        hostname: None,
+    });
+    let c = ServerConfig::new(vec![s]);
+    let duid = vec![0xff, 1, 2, 3, 4, 5];
+
+    let mut d = req(MessageType::Discover, 7);
+    d.opts_mut()
+        .insert(DhcpOption::ClientIdentifier(duid.clone()));
+    let offer_out = handle(&c, &mut t, &d, ctx(20));
+    let offer = offer_out.reply().unwrap();
+    assert_eq!(offer.msg.yiaddr(), ip(12));
+    // OFFER 阶段旧 Bound .10 暂不破坏
+    assert!(t.get_by_ip(SID, ip(10)).is_some());
+
+    let mut r = req(MessageType::Request, 7);
+    r.opts_mut()
+        .insert(DhcpOption::ClientIdentifier(duid.clone()));
+    r.opts_mut().insert(DhcpOption::RequestedIpAddress(ip(12)));
+    r.opts_mut().insert(DhcpOption::ServerIdentifier(SERVER));
+    let ack_out = handle(&c, &mut t, &r, ctx(21));
+    let ack = ack_out.reply().unwrap();
+    assert_eq!(msg_type(&ack.msg), MessageType::Ack);
+    assert_eq!(ack.msg.yiaddr(), ip(12));
+
+    // 旧动态租约 .10 必须被回收，同 MAC 绝不同时占用两个 IP
+    assert!(t.get_by_ip(SID, ip(10)).is_none(), "旧动态租约应被回收");
+    assert_eq!(t.all().len(), 1);
+    assert_eq!(
+        t.get_by_ip(SID, ip(12)).unwrap().client,
+        ClientId::Opt61(duid)
+    );
+}
+
+#[test]
+fn different_mac_cannot_take_over_another_macs_active_reservation_lease() {
+    let mut s = lab_scope();
+    s.reservations.push(Reservation {
+        client: ClientId::Mac(MacAddr(mac(7))),
+        ip: ip(12),
+        hostname: None,
+    });
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    // 先由客户端 8 持有 .12（例如设置保留前就已经拿了 .12）
+    t.insert(bound(ip(12), 8, 5000));
+
+    // 客户端 7 带 opt61（chaddr = mac(7)）不能抢走客户端 8 的未过期租约
+    let duid = vec![0xff, 9, 9, 9];
+    let mut d = req(MessageType::Discover, 7);
+    d.opts_mut()
+        .insert(DhcpOption::ClientIdentifier(duid.clone()));
+    assert!(handle(&c, &mut t, &d, ctx(100)).reply().is_none());
+
+    let mut r = req(MessageType::Request, 7);
+    r.opts_mut().insert(DhcpOption::ClientIdentifier(duid));
+    r.opts_mut().insert(DhcpOption::RequestedIpAddress(ip(12)));
+    r.opts_mut().insert(DhcpOption::ServerIdentifier(SERVER));
+    assert_eq!(
+        msg_type(&handle(&c, &mut t, &r, ctx(101)).reply().unwrap().msg),
+        MessageType::Nak
+    );
+}
+
+#[test]
+fn disabling_hw_address_fallback_keeps_opt61_isolated() {
+    let mut s = lab_scope();
+    s.reservation_identifiers = vec![lessor_core::ReservationIdentifier::ClientId];
+    s.reservations.push(Reservation {
+        client: ClientId::Mac(MacAddr(mac(7))),
+        ip: ip(12),
+        hostname: None,
+    });
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    let duid = vec![0xff, 7, 7, 7];
+    let mut d = req(MessageType::Discover, 7);
+    d.opts_mut().insert(DhcpOption::ClientIdentifier(duid));
+    let offer_out = handle(&c, &mut t, &d, ctx(10));
+    let offer = offer_out.reply().unwrap();
+    assert_eq!(
+        offer.msg.yiaddr(),
+        ip(10),
+        "禁用 hw-address 回退时不应命中 MAC 保留"
+    );
+}

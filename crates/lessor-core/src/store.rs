@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::addr::ClientId;
+use crate::addr::{ClientId, MacAddr};
 use crate::lease::{Lease, LeaseState, UnixTime};
 use crate::scope::{Scope, ScopeId};
 
@@ -39,6 +39,17 @@ pub trait LeaseStore {
     }
     /// 写入或覆盖。实现必须维护好双向索引的一致性。
     fn insert(&mut self, lease: Lease);
+
+    /// 认领静态保留地址，并允许同一硬件 MAC 在切换客户端标识后平滑接管。
+    fn try_claim_for_reservation(
+        &mut self,
+        lease: Lease,
+        now: UnixTime,
+        takeover_mac: Option<MacAddr>,
+    ) -> Result<bool, StoreError> {
+        let _ = takeover_mac;
+        self.try_claim(lease, now)
+    }
 
     /// **原子占位**：地址此刻能给这个客户端用就占下并返回 `true`，
     /// 已被别人占着就返回 `false`，调用方换下一个候选。
@@ -129,6 +140,37 @@ impl MemoryStore {
     }
 }
 
+impl MemoryStore {
+    fn reclaim_same_owner_other_ips(
+        &mut self,
+        scope: ScopeId,
+        keep_ip: Ipv4Addr,
+        client: &ClientId,
+        mac: Option<MacAddr>,
+        new_state: LeaseState,
+        now: UnixTime,
+    ) {
+        let hw = mac.filter(|m| !m.is_zero());
+        let stale: Vec<Ipv4Addr> = self
+            .leases
+            .values()
+            .filter(|l| {
+                l.scope_id == scope
+                    && l.ip != keep_ip
+                    && l.state != LeaseState::Declined
+                    && (new_state == LeaseState::Bound
+                        || l.state != LeaseState::Bound
+                        || l.is_expired(now))
+                    && (&l.client == client || hw.is_some_and(|m| l.hardware_mac() == Some(m)))
+            })
+            .map(|l| l.ip)
+            .collect();
+        for ip in stale {
+            self.remove(scope, ip);
+        }
+    }
+}
+
 impl LeaseStore for MemoryStore {
     fn get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
         self.leases.get(&(scope, ip)).cloned()
@@ -137,6 +179,45 @@ impl LeaseStore for MemoryStore {
     fn get_by_client(&self, scope: ScopeId, client: &ClientId) -> Option<Lease> {
         let ip = self.index.get(&(scope, client.clone()))?;
         self.leases.get(&(scope, *ip)).cloned()
+    }
+
+    fn try_claim_for_reservation(
+        &mut self,
+        lease: Lease,
+        now: UnixTime,
+        takeover_mac: Option<MacAddr>,
+    ) -> Result<bool, StoreError> {
+        let hw = takeover_mac.filter(|m| !m.is_zero());
+        if let Some(old) = self.leases.get(&(lease.scope_id, lease.ip))
+            && !old.is_expired(now)
+        {
+            if old.state == LeaseState::Declined {
+                return Ok(false);
+            }
+            let same_client = old.client == lease.client;
+            let same_mac = hw.is_some_and(|m| old.hardware_mac() == Some(m));
+            if old.is_active(now) && !same_client && !same_mac {
+                return Ok(false);
+            }
+            if old.state == LeaseState::Bound && lease.state == LeaseState::Offered {
+                self.reclaim_same_owner_other_ips(
+                    lease.scope_id,
+                    lease.ip,
+                    &lease.client,
+                    hw,
+                    lease.state,
+                    now,
+                );
+                return Ok(true);
+            }
+        }
+        let scope_id = lease.scope_id;
+        let ip = lease.ip;
+        let client = lease.client.clone();
+        let state = lease.state;
+        self.insert(lease);
+        self.reclaim_same_owner_other_ips(scope_id, ip, &client, hw, state, now);
+        Ok(true)
     }
 
     fn insert(&mut self, lease: Lease) {
@@ -262,6 +343,7 @@ pub fn allocate<S, F>(
     scope: &Scope,
     store: &mut S,
     client: &ClientId,
+    mac: Option<MacAddr>,
     request: AddressRequest,
     now: UnixTime,
     mut make_lease: F,
@@ -271,23 +353,29 @@ where
     F: FnMut(Ipv4Addr) -> Lease,
 {
     let sid = scope.id;
+    let hw = mac.filter(|m| !m.is_zero()).or(match client {
+        ClientId::Mac(m) if !m.is_zero() => Some(*m),
+        _ => None,
+    });
 
     // 保留限制地址选择，但不能覆盖另一个客户端已经获得的租期。
-    if let Some(res) = scope.reservation_for(client) {
+    // 当同一硬件 MAC 切换客户端标识（如 UEFI → systemd-networkd DUID）
+    // 命中同一保留时，允许接管原 MAC 持有的保留地址并清理旧租约。
+    if let Some(res) = scope.reservation_for(client, hw) {
         let ip = res.ip;
-        return Ok(
-            (request.accepts(ip) && store.try_claim(make_lease(ip), now)?).then_some(Allocation {
-                ip,
-                source: AllocSource::Reservation,
-            }),
-        );
+        return Ok((request.accepts(ip)
+            && store.try_claim_for_reservation(make_lease(ip), now, hw)?)
+        .then_some(Allocation {
+            ip,
+            source: AllocSource::Reservation,
+        }));
     }
 
     // 续用原有地址。重发 OFFER 要保留已 ACK 的租期，REQUEST 才提交新租期。
     if let Some(existing) = store.try_get_by_client(sid, client)?
         && existing.state != LeaseState::Declined
         && scope.is_poolable(existing.ip)
-        && !scope.is_reserved_for_other(existing.ip, client)
+        && !scope.is_reserved_for_other(existing.ip, client, hw)
     {
         let ip = existing.ip;
         if !request.accepts(ip) {
@@ -307,7 +395,7 @@ where
     };
     if let Some(want) = requested
         && scope.is_poolable(want)
-        && !scope.is_reserved_for_other(want, client)
+        && !scope.is_reserved_for_other(want, client, hw)
         && !store.is_occupied_elsewhere(want)
         && store.try_claim(make_lease(want), now)?
     {
@@ -321,7 +409,7 @@ where
         return Ok(None);
     }
     for ip in scope.poolable_addrs() {
-        if !scope.is_reserved_for_other(ip, client)
+        if !scope.is_reserved_for_other(ip, client, hw)
             && !store.is_occupied_elsewhere(ip)
             && store.try_claim(make_lease(ip), now)?
         {
@@ -384,7 +472,7 @@ mod tests {
         want: Option<Ipv4Addr>,
         now: UnixTime,
     ) -> Option<Allocation> {
-        allocate(s, t, c, AddressRequest::Discover(want), now, |addr| {
+        allocate(s, t, c, None, AddressRequest::Discover(want), now, |addr| {
             bound_in(s.id, addr, c, now + 3600)
         })
         .unwrap()

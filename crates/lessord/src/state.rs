@@ -164,6 +164,15 @@ impl LeaseStore for StoreWithProbe {
     fn try_claim(&mut self, lease: Lease, now: UnixTime) -> Result<bool, StoreError> {
         self.store.try_claim(lease, now)
     }
+    fn try_claim_for_reservation(
+        &mut self,
+        lease: Lease,
+        now: UnixTime,
+        takeover_mac: Option<lessor_core::MacAddr>,
+    ) -> Result<bool, StoreError> {
+        self.store
+            .try_claim_for_reservation(lease, now, takeover_mac)
+    }
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
         self.store.remove(scope, ip)
     }
@@ -229,6 +238,17 @@ impl LeaseStore for Store {
         match self {
             Self::Memory(s) => s.try_claim(lease, now),
             Self::Sqlite(s) => s.try_claim(lease, now),
+        }
+    }
+    fn try_claim_for_reservation(
+        &mut self,
+        lease: Lease,
+        now: UnixTime,
+        takeover_mac: Option<lessor_core::MacAddr>,
+    ) -> Result<bool, StoreError> {
+        match self {
+            Self::Memory(s) => s.try_claim_for_reservation(lease, now, takeover_mac),
+            Self::Sqlite(s) => s.try_claim_for_reservation(lease, now, takeover_mac),
         }
     }
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
@@ -466,6 +486,7 @@ pub struct ScopePatch {
     pub router: Option<Option<Ipv4Addr>>,
     pub dns: Option<Vec<Ipv4Addr>>,
     pub lease_secs: Option<u32>,
+    pub reservation_identifiers: Option<Vec<lessor_core::ReservationIdentifier>>,
     /// 网络引导参数。`Some(None)` 是显式清空。
     pub boot: Option<Option<lessor_core::BootConfig>>,
 }
@@ -482,6 +503,7 @@ pub struct ScopeStatus {
     pub capacity: u64,
     pub used: u64,
     pub reservations: usize,
+    pub reservation_identifiers: Vec<lessor_core::ReservationIdentifier>,
     /// 当前界面只支持编辑一个连续地址池。多池的导入配置仍保留，状态接口
     /// 只投影第一个，避免编辑一个卡片时悄悄覆盖其余池。
     pub pool_start: Option<Ipv4Addr>,
@@ -1199,6 +1221,7 @@ impl AppState {
                     capacity: s.capacity(),
                     used: g.store.store.used_in(s.id, t),
                     reservations: s.reservations.len(),
+                    reservation_identifiers: s.reservation_identifiers.clone(),
                     pool_start: s.pools.first().map(|pool| pool.start),
                     pool_end: s.pools.first().map(|pool| pool.end),
                     router: s.router,
@@ -1589,6 +1612,9 @@ impl AppState {
             next.lease_secs = secs;
             next.offer_secs = next.offer_secs.min(secs);
         }
+        if let Some(ids) = patch.reservation_identifiers {
+            next.reservation_identifiers = ids;
+        }
         if let Some(boot) = patch.boot {
             next.boot = boot.filter(|b| !b.is_empty());
         }
@@ -1681,15 +1707,20 @@ impl AppState {
             .try_get_by_ip(id, r.ip)
             .map_err(|_| ConfigChangeError::Invalid(vec!["租约库不可读，请稍后重试".to_owned()]))?;
         let at = now();
-        if let Some(lease) = held
-            && !lease.is_expired(at)
-            && (lease.state == lessor_core::LeaseState::Declined
-                || (lease.is_active(at) && lease.client != r.client))
-        {
-            return Err(ConfigChangeError::Invalid(vec![format!(
-                "{} 已被占用或正在冲突隔离，请等待释放或到期后再设置保留",
-                r.ip
-            )]));
+        if let Some(lease) = held {
+            let same_mac = match (&r.client, lease.hardware_mac()) {
+                (lessor_core::ClientId::Mac(m), Some(hw)) => *m == hw,
+                _ => false,
+            };
+            if !lease.is_expired(at)
+                && (lease.state == lessor_core::LeaseState::Declined
+                    || (lease.is_active(at) && lease.client != r.client && !same_mac))
+            {
+                return Err(ConfigChangeError::Invalid(vec![format!(
+                    "{} 已被占用或正在冲突隔离，请等待释放或到期后再设置保留",
+                    r.ip
+                )]));
+            }
         }
         let mut next = g.config();
         let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
@@ -2131,5 +2162,54 @@ mod tests {
         assert_eq!(listeners[0].server_ip, new_ip);
         assert_eq!(rx.try_recv().unwrap().server_ip, new_ip);
         assert!(state.leases().await.is_empty(), "旧网段租约应自动清空");
+    }
+
+    #[tokio::test]
+    async fn add_reservation_by_mac_allows_ip_held_by_same_mac_opt61_lease() {
+        let server_ip = Ipv4Addr::new(10, 2, 10, 1);
+        let mut scope = lessor_core::Scope::new(1, "direct", Ipv4Addr::new(10, 2, 10, 0), 24);
+        scope.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 2, 10, 10), Ipv4Addr::new(10, 2, 10, 20))
+                .unwrap(),
+        );
+        let state = AppState::new(Config {
+            listeners: vec![Listener {
+                server_ip,
+                iface: None,
+            }],
+            scopes: vec![scope],
+            discovery: DiscoverySettings::default(),
+        });
+
+        let mac = [0x9c, 0x6b, 0x00, 0xb5, 0xfe, 0x9b];
+        let duid = vec![0xff, 0x01, 0x02, 0x03, 0x04];
+        {
+            use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode};
+            let mut req = Message::default();
+            req.set_opcode(Opcode::BootRequest).set_chaddr(&mac);
+            req.opts_mut()
+                .insert(DhcpOption::MessageType(MessageType::Request));
+            req.opts_mut()
+                .insert(DhcpOption::ClientIdentifier(duid.clone()));
+            req.opts_mut()
+                .insert(DhcpOption::RequestedIpAddress(Ipv4Addr::new(10, 2, 10, 10)));
+            req.opts_mut()
+                .insert(DhcpOption::ServerIdentifier(server_ip));
+            let ack = state.handle_packet(&req, server_ip).await;
+            assert!(ack.reply().is_some());
+        }
+
+        // 同一 MAC 已经以 Opt61 持有 .10，此时按 MAC 补加保留到 .10 应被允许
+        state
+            .add_reservation(
+                ScopeId(1),
+                lessor_core::Reservation {
+                    client: lessor_core::ClientId::Mac(lessor_core::MacAddr(mac)),
+                    ip: Ipv4Addr::new(10, 2, 10, 10),
+                    hostname: Some("node-10".into()),
+                },
+            )
+            .await
+            .unwrap();
     }
 }
