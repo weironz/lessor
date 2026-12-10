@@ -167,6 +167,44 @@ version v:
 ci:
     gh run list --limit 5
 
+# 本地完整发版流水线（不依赖 GitHub Actions 额度，实现见 scripts/local-release.sh）。
+#
+# 顺序：release-check → release-windows → release-linux → release-sbom → release-docker → release-publish。
+# 每个环节都可以单独执行；产物统一暂存在 release-dist/（已加入 .gitignore）。
+#
+# 签名控制（sign 参数）：
+#   - auto（默认）：若环境变量 TAURI_SIGNING_PRIVATE_KEY 已设置则签名并生成 latest.json，
+#                   否则产出未签名 NSIS 安装程序并跳过 .sig / latest.json；
+#   - require：强制要求已配置 TAURI_SIGNING_PRIVATE_KEY，缺失直接报错；
+#   - off：显式跳过自动更新签名。
+[doc("本地一键发版（校验 → 构建 Windows/Linux/SBOM → 推镜像 → 推标签并发 GitHub Release）")]
+release sign="auto":
+    "$BASH" scripts/local-release.sh all {{sign}}
+
+[doc("发版前校验：四处版本号一致、公钥配置、前端构建与全量 fmt/clippy/test")]
+release-check:
+    "$BASH" scripts/local-release.sh check
+
+[doc("本地构建 Windows CLI 压缩包与 NSIS 桌面端安装程序（sign=auto|require|off）")]
+release-windows sign="auto":
+    "$BASH" scripts/local-release.sh windows {{sign}}
+
+[doc("通过本地 Docker 容器构建 Linux x86_64 二进制与命令行压缩包")]
+release-linux:
+    "$BASH" scripts/local-release.sh linux
+
+[doc("生成 SPDX SBOM（优先用本机 syft，否则自动用 anchore/syft Docker 镜像）")]
+release-sbom:
+    "$BASH" scripts/local-release.sh sbom
+
+[doc("构建并推送 Docker Hub 与阿里云 ACR 镜像（需先运行 just release-linux）")]
+release-docker hub_user="willdockerhub" acr_registry="registry.cn-shenzhen.aliyuncs.com" acr_namespace="willspace":
+    "$BASH" scripts/local-release.sh docker {{hub_user}} {{acr_registry}} {{acr_namespace}}
+
+[doc("校验本地发版产物、打 tag、推送到远端并发布 GitHub Release")]
+release-publish:
+    "$BASH" scripts/local-release.sh publish
+
 # ---------------------------------------------------------------- 生产
 
 # 这条只是本机验一下 compose 写得对不对，不部署到任何地方。

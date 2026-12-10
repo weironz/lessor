@@ -132,6 +132,30 @@ services:
         echo "客户端结束，退出码 $$rc"
         exit $$rc
 
+  # ---- 本地发版：构建 Linux x86_64 发布二进制 ----
+  #
+  # GitHub Actions 额度耗尽时走本地发布（just release-linux）。
+  # 使用 Debian bookworm 镜像以兼容主流发行版 glibc（Debian 12/13、Ubuntu 22.04/24.04），
+  # 并复用 cargo-registry 与 linux-target 命名卷保持增量编译速度。
+  release-linux:
+    image: rust:1-bookworm
+    profiles: [release]
+    working_dir: /src
+    volumes:
+      - ../:/src:ro
+      - ../release-dist/linux-bin:/out:rw
+      - cargo-registry:/usr/local/cargo/registry
+      - linux-target:/target
+    environment:
+      CARGO_TARGET_DIR: /target
+    command:
+      - sh
+      - -eu
+      - -c
+      - |
+        cargo build --release --locked -p lessord -p lessor-net -p lessorctl
+        install -m 0755 /target/release/lessord /target/release/lessor-netcfg /target/release/lessorctl /out/
+
   # ---- 注册系统服务的成功路径 ----
   #
   # M6 当时只验了"权限不足时报错正确"，装上去、开机自启、崩溃拉起、干净卸载
