@@ -8,6 +8,34 @@
 
 ## [Unreleased]
 
+## [0.0.12] - 2026-12-10
+
+面向 NVIDIA HGX B200 / ZeroRack 裸金属装机场景的集中增强与全仓稳定性加固。
+
+### Added
+
+- **静态保留 MAC 回退匹配与同 MAC 租约平滑接管**：静态保留查询默认按 `["client-id", "hw-address"]` 依次匹配（可按作用域配置 `reservationIdentifiers`），同一网卡在 UEFI HTTPClient → Linux ipconfig → Ubuntu systemd-networkd（RFC 4361 Option 61）阶段切换客户端标识时，平滑接管同一静态保留 IP 并回收旧租约，避免同 MAC 并发占用多个地址。
+- **REST API 读写一致性补齐**：开放 `GET /api/scopes`、`GET /api/scopes/{id}`、`GET /api/scopes/{id}/reservations`（返回扁平 `client` 字段兼容 ZeroRack 契约）、`GET/PATCH /api/scopes/{id}/boot/http-url`（支持 `expected` CAS 校验与 `409 Conflict`）；所有未匹配的 `/api/*` 路径统一返回 JSON `404`，不再落入前端 SPA fallback。
+- **按 `vendorClass` 区分引导策略 & 单机保留级网启覆盖**：作用域新增 `bootPolicy`（`all` / `http-only` / `pxe-only`），支持 HTTP-only 模式下忽略 `PXEClient` 请求加速进入 `HTTPClient`；静态保留条目支持 `PATCH /api/scopes/{id}/reservations/{client}` 与单机 `boot` 覆盖（覆写 `httpUrl` 或显式 `disabled` 禁用网启）。
+- **结构化 DHCP 事务日志与可观测性增强**：新增 `GET /api/logs`（内存环形缓冲，支持 `mac`、`scopeId`、`limit` 过滤）；前端租约表新增 `vendorClass` 展示列，支持按阶段一眼区分 UEFI / initramfs / Live / OS；支持秒级租约在线探测、链路热插拔监听与直连作用域原地切换网段。
+- **Web UI 管理令牌支持与诊断横幅**：支持 `--token`（`authRequired`）会话级令牌输入与 401 自动弹窗提示；界面展示 `quietNote` / `quietHint` 排查横幅、`observing` 只看不答状态标签与首屏加载态。
+- **本地发版流水线**：在 `justfile` 与 `scripts/local-release.sh` 沉淀 `just release`（及分步 `release-check` / `release-windows` / `release-linux` / `release-sbom` / `release-docker` / `release-publish`），不依赖 GitHub Actions 额度即可本地完成跨平台构建、SBOM 生成、镜像推送与 GitHub Release 发布。
+
+### Changed
+
+- **静态保留与动态池隔离 + 大镜像租期保障**：允许静态保留 IP 位于动态池外（只要在作用域子网内且合法），动态分配强制避开所有静态保留 IP 与监听地址；优化装机场景推荐租期并在配置校验与前端表单给出大镜像短租期提醒。
+- **静态保留 Option 12 下发与续租元数据保留**：命中静态保留时将 `Reservation.hostname` 作为 Option 12 下发并在租约中兜底；客户端续租未携带 Option 12/60 时保留原 `hostname` 与 `vendorClass`。
+- **内置引导文件服务流式化**：HTTP 静态文件改为 64 KiB 分块流式传输并附带 `Content-Length` 与 `HEAD` 支持；TFTP 改为按 `blksize` 流式读取、64 并发信号量限流并统一标准 NetASCII 错误文案。
+- **Windows `--install-service` 明确提示**：由于 `lessord` 未实现 Windows SCM 控制协议、直接 `sc.exe` 注册必然触发 Error 1053，现快速失败并给出 NSSM / WinSW / 任务计划程序托管指引（保留 `--uninstall-service` 清理旧残留项）。
+
+### Fixed
+
+- **所有 `/api/*` 与 `/readyz` JSON 响应显式附带 `charset=utf-8`**，修复 Windows PowerShell 5.1 下中文网卡名乱码。
+- **多直连作用域 `ciaddr` 路由修正**：将 `select_scope` 的 `ciaddr` 优先匹配仅限 `via_relay` 作用域，避免直连客户端跨网段带着旧 `ciaddr` 命中错误作用域。
+- **守护进程信号、时钟与写锁加固**：Unix 支持 `SIGTERM` 优雅退出；`--idle-exit` / `uptimeSecs` / `quietNote` 改用单调时钟免疫 NTP 跳变；无绑定监听器时抑制 `quietNote` 误报；配置持久化通过独立 `config_edit_lock` + `spawn_blocking` 在锁外 `fsync` 不阻塞 DHCP 握手；`--observe` 模式下禁止主动探测 API（返回 `409`）；`guard` 放行 `HEAD`。
+- **桌面壳与前端细节修复**：桌面壳 `is_up` 改为 HTTP 探测 `/api/state` 特征避免误 attach 到 8080 端口上的其他程序；关闭 `withGlobalTauri` 并在远程 `LESSOR_URL` 下隐藏自动更新入口；租约页切 Tab 自动探测改为 30 秒 `checkedAt` 节流；保留项「禁网启 / 恢复网启」切换不再清空已配置的自定义 `httpUrl`。
+- **发现与 CLI 加固**：大网段 / `!sweep` RMCP 响应后补查邻居表回填 MAC；`dhcp_discover` 零填充至 300 字节；Windows ICMP 探测限流 64 并发；`lessorctl` 对回环地址关闭代理并复用 `POST /discover` 响应。
+
 ## [0.0.11] - 2026-12-02
 
 ### Added
@@ -354,7 +382,8 @@ lessord --install-service --config /var/lib/lessord/lessor.json ...
   （`registry.cn-shenzhen.aliyuncs.com/willspace/lessord`）镜像；
   NSIS 桌面安装程序；Linux / Windows 命令行压缩包
 
-[Unreleased]: https://github.com/weironz/lessor/compare/v0.0.11...HEAD
+[Unreleased]: https://github.com/weironz/lessor/compare/v0.0.12...HEAD
+[0.0.12]: https://github.com/weironz/lessor/compare/v0.0.11...v0.0.12
 [0.0.11]: https://github.com/weironz/lessor/compare/v0.0.10...v0.0.11
 [0.0.10]: https://github.com/weironz/lessor/compare/v0.0.9...v0.0.10
 [0.0.9]: https://github.com/weironz/lessor/compare/v0.0.8...v0.0.9
