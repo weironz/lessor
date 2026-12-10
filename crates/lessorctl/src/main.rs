@@ -99,13 +99,33 @@ struct ApiClient {
     token: Option<String>,
 }
 
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    let rest = endpoint
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| endpoint.trim().strip_prefix("https://"))
+        .unwrap_or(endpoint.trim());
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl ApiClient {
     fn new(endpoint: String, token: Option<String>) -> Result<Self> {
+        let mut builder = Client::builder().timeout(Duration::from_secs(15));
+        // 本机回环接口不走环境变量 HTTP_PROXY，避免跳板机配了代理时连不上 127.0.0.1
+        if is_loopback_endpoint(&endpoint) {
+            builder = builder.no_proxy();
+        }
         Ok(Self {
-            http: Client::builder()
-                .timeout(Duration::from_secs(15))
-                .build()
-                .context("无法初始化 HTTP 客户端")?,
+            http: builder.build().context("无法初始化 HTTP 客户端")?,
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             token,
         })
@@ -134,7 +154,7 @@ impl ApiClient {
         serde_json::from_str(&body).context("lessord 返回的不是有效 JSON")
     }
 
-    async fn discover(&self, scope: u32, scan_wait_ms: u64) -> Result<()> {
+    async fn discover(&self, scope: u32, scan_wait_ms: u64) -> Result<Value> {
         let req_timeout = Duration::from_millis(
             scan_wait_ms
                 .clamp(200, 10_000)
@@ -159,8 +179,7 @@ impl ApiClient {
                         .context("无法连接 lessord；请确认服务正在运行且 --endpoint 正确")
                 }
             })?;
-        let _ = self.response_json(response).await?;
-        Ok(())
+        self.response_json(response).await
     }
 
     async fn devices(&self, scope: u32, kind: Option<DeviceKind>) -> Result<Value> {
@@ -208,9 +227,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let started = Instant::now();
             let timeout = Duration::from_secs(timeout);
             loop {
-                api.discover(scope, scan_wait_ms).await?;
-                let devices = api.devices(scope, Some(kind)).await?;
-                if let Some(device) = pick_current_device(&devices) {
+                // POST /discover 响应已包含完整 /data/devices，直接按类型与 currentAddress 筛选，省去二次 GET
+                let devices = api.discover(scope, scan_wait_ms).await?;
+                if let Some(device) = pick_current_device(&devices, Some(kind)) {
                     print_json(device)?;
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -226,11 +245,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
-fn pick_current_device(devices: &Value) -> Option<&Value> {
+fn pick_current_device(devices: &Value, kind: Option<DeviceKind>) -> Option<&Value> {
     let list = devices.pointer("/data/devices").and_then(Value::as_array)?;
+    let matches_kind =
+        |d: &&Value| kind.is_none_or(|k| d.get("kind").and_then(Value::as_str) == Some(k.as_api()));
     list.iter()
+        .filter(matches_kind)
         .find(|d| d.get("currentAddress").and_then(Value::as_bool) == Some(true))
-        .or_else(|| list.iter().find(|d| d.get("currentAddress").is_none()))
+        .or_else(|| {
+            list.iter()
+                .filter(matches_kind)
+                .find(|d| d.get("currentAddress").is_none())
+        })
 }
 
 #[tokio::main]
@@ -260,16 +286,21 @@ mod tests {
         let payload = json!({
             "data": {
                 "devices": [
-                    { "ip": "10.0.0.10", "currentAddress": false },
-                    { "ip": "10.0.0.20", "currentAddress": true }
+                    { "ip": "10.0.0.5", "kind": "device", "currentAddress": true },
+                    { "ip": "10.0.0.10", "kind": "bmc", "currentAddress": false },
+                    { "ip": "10.0.0.20", "kind": "bmc", "currentAddress": true }
                 ]
             }
         });
         assert_eq!(
-            pick_current_device(&payload)
+            pick_current_device(&payload, Some(DeviceKind::Bmc))
                 .and_then(|d| d.get("ip"))
                 .and_then(Value::as_str),
             Some("10.0.0.20")
         );
+        assert!(is_loopback_endpoint("http://127.0.0.1:8080"));
+        assert!(is_loopback_endpoint("http://localhost:8080"));
+        assert!(is_loopback_endpoint("http://[::1]:8080"));
+        assert!(!is_loopback_endpoint("http://10.0.0.1:8080"));
     }
 }

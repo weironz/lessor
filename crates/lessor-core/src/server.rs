@@ -124,28 +124,20 @@ impl ServerConfig {
     ///
     /// 按三个线索依次判断客户端在哪个网段：
     ///
+    /// 选作用域的优先级（RFC 2131 §4.3）：
     /// 1. **`giaddr`** —— 经中继来的报文，那是客户端所在网段的网关地址。
-    /// 2. **`ciaddr`** —— 客户端已经持有的地址。**续租时只有这一条线索**：
-    ///    RENEW 是客户端直接单播给服务器的，不经过中继，所以没有 `giaddr`。
-    ///    漏了这一层的话，被中继网段的续租会退到第 3 条、选中收包监听器
-    ///    所在的那个**别的**网段，然后因为"请求的地址不属于本子网"被 NAK ——
-    ///    一个还在正常工作的客户端会被迫丢掉租约重来。
+    /// 2. **`ciaddr`（仅限经中继作用域）** —— 被中继网段单播 RENEW 不经过中继、
+    ///    不带 `giaddr`，只靠 `ciaddr` 命中对应 `via_relay` 作用域；而直连网段
+    ///    客户端换插到另一张直连网卡时，不按旧 `ciaddr` 误选旧直连作用域，必须
+    ///    落回收包网卡所在作用域并返回 NAK。
     /// 3. **收包监听器的本机地址** —— 直连的常规情况。
-    fn scope_key(req: &Message, ctx: &RecvCtx) -> Ipv4Addr {
-        if !req.giaddr().is_unspecified() {
-            req.giaddr()
-        } else if !req.ciaddr().is_unspecified() {
-            req.ciaddr()
-        } else {
-            ctx.server_ip
-        }
-    }
-
-    pub fn select_scope(&self, req: &Message, ctx: &RecvCtx) -> Result<&Scope, DropReason> {
-        let key = Self::scope_key(req, ctx);
+    fn select_matching<F>(&self, pred: F) -> Result<&Scope, DropReason>
+    where
+        F: Fn(&Scope) -> bool,
+    {
         let mut saw_disabled = false;
         for scope in &self.scopes {
-            if scope.contains(key) {
+            if pred(scope) {
                 if scope.enabled {
                     return Ok(scope);
                 }
@@ -159,15 +151,43 @@ impl ServerConfig {
         }
     }
 
+    pub fn select_scope(&self, req: &Message, ctx: &RecvCtx) -> Result<&Scope, DropReason> {
+        if !req.giaddr().is_unspecified() {
+            let key = req.giaddr();
+            return self.select_matching(|s| s.contains(key));
+        }
+        if !req.ciaddr().is_unspecified() {
+            let key = req.ciaddr();
+            if self.scopes.iter().any(|s| s.via_relay && s.contains(key)) {
+                return self.select_matching(|s| s.via_relay && s.contains(key));
+            }
+        }
+        let key = ctx.server_ip;
+        self.select_matching(|s| s.contains(key))
+    }
+
     /// 返回报文落入的作用域 ID（优先启用作用域，若均被禁用则回退到首个网段匹配的作用域），用于日志过滤。
     pub fn matching_scope_id(&self, req: &Message, ctx: &RecvCtx) -> Option<ScopeId> {
-        let key = Self::scope_key(req, ctx);
-        self.scopes
-            .iter()
-            .filter(|s| s.contains(key))
-            .find(|s| s.enabled)
-            .or_else(|| self.scopes.iter().find(|s| s.contains(key)))
-            .map(|s| s.id)
+        let find_id = |pred: &dyn Fn(&Scope) -> bool| {
+            self.scopes
+                .iter()
+                .filter(|s| pred(s))
+                .find(|s| s.enabled)
+                .or_else(|| self.scopes.iter().find(|s| pred(s)))
+                .map(|s| s.id)
+        };
+        if !req.giaddr().is_unspecified() {
+            let key = req.giaddr();
+            return find_id(&|s| s.contains(key));
+        }
+        if !req.ciaddr().is_unspecified() {
+            let key = req.ciaddr();
+            if let Some(id) = find_id(&|s| s.via_relay && s.contains(key)) {
+                return Some(id);
+            }
+        }
+        let key = ctx.server_ip;
+        find_id(&|s| s.contains(key))
     }
 }
 
@@ -373,6 +393,12 @@ fn apply_scope_options(
     if let Some(d) = &scope.domain {
         opts.insert(DhcpOption::DomainName(d.clone()));
     }
+    if let Some(host) = reservation
+        .and_then(|r| r.hostname.as_deref())
+        .filter(|h| !h.is_empty())
+    {
+        opts.insert(DhcpOption::Hostname(host.to_owned()));
+    }
 
     let client = boot_client_of(req);
     let suppress_pxe =
@@ -505,9 +531,10 @@ fn on_discover<S: LeaseStore + ?Sized>(
 
     // 挑地址的同时就占下来（短超时占位），防止并发的 DISCOVER 拿到同一个。
     // 客户端不跟进 REQUEST 的话，很快就会被回收。
-    let hostname = hostname(req);
-    let vendor_class = vendor_class(req);
     let mac = hardware_mac(req, client);
+    let reservation = scope.reservation_for(client, mac);
+    let hostname = hostname(req).or_else(|| reservation.and_then(|r| r.hostname.clone()));
+    let vendor_class = vendor_class(req);
     let alloc = allocate(
         scope,
         store,
@@ -627,8 +654,13 @@ fn on_request<S: LeaseStore + ?Sized>(
         ctx.now
     };
 
-    let hostname = hostname(req);
-    let vendor_class = vendor_class(req);
+    let reservation = scope.reservation_for(client, mac);
+    // 续租报文常省略 Option 12 / 60；保留原有主机名和 vendor_class，避免租约元数据被清空。
+    let hostname = hostname(req)
+        .or_else(|| reservation.and_then(|r| r.hostname.clone()))
+        .or_else(|| existing.as_ref().and_then(|l| l.hostname.clone()));
+    let vendor_class =
+        vendor_class(req).or_else(|| existing.as_ref().and_then(|l| l.vendor_class.clone()));
     let alloc = allocate(
         scope,
         store,

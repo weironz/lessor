@@ -229,12 +229,33 @@ pub async fn scan(opts: Options) -> Vec<Device> {
                 None,
             );
         }
-    } else if opts.sweep {
-        debug!(
-            hosts = total_hosts,
-            limit = opts.sweep_limit,
-            "网段过大，跳过逐个探测"
-        );
+    } else {
+        if opts.sweep {
+            debug!(
+                hosts = total_hosts,
+                limit = opts.sweep_limit,
+                "网段过大，跳过逐个探测"
+            );
+        }
+        // sweep=false 或大网段跳过全量扫描时，RMCP 探测本身也会触发系统 ARP；
+        // 若有 RMCP 应答设备尚未补齐 MAC，则顺手读一次邻居表回填。
+        let need_mac: std::collections::HashSet<Ipv4Addr> = found
+            .iter()
+            .filter(|(_, d)| d.mac.is_none())
+            .map(|(ip, _)| *ip)
+            .collect();
+        if !need_mac.is_empty() {
+            let after = tokio::task::spawn_blocking(neighbor::neighbors)
+                .await
+                .unwrap_or_default();
+            for n in after {
+                if need_mac.contains(&n.ip)
+                    && let Some(dev) = found.get_mut(&n.ip)
+                {
+                    dev.mac = Some(n.mac);
+                }
+            }
+        }
     }
 
     // BMC 排前面，其余按地址排
@@ -295,6 +316,10 @@ pub fn dhcp_discover(xid: u32, mac: [u8; 6]) -> Vec<u8> {
     p.extend_from_slice(&[0x63, 0x82, 0x53, 0x63]); // magic cookie
     p.extend_from_slice(&[53, 1, 1]); // option 53 = DISCOVER
     p.push(0xff);
+    // RFC 1542 §2.1 要求 BOOTP/DHCP 报文最小 300 字节，防止严格交换机或服务器丢弃短包
+    if p.len() < 300 {
+        p.resize(300, 0);
+    }
     p
 }
 

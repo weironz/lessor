@@ -247,7 +247,7 @@ fn looks_like_url(s: &str) -> bool {
 /// 配置校验发现的问题。
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum ScopeError {
-    #[error("前缀长度 {0} 不合法（应为 0-32）")]
+    #[error("前缀长度 {0} 不合法（应为 1-32）")]
     BadPrefix(u8),
     #[error("{subnet} 不是 /{prefix} 的网络地址，主机位不为零")]
     NotANetworkAddress { subnet: Ipv4Addr, prefix: u8 },
@@ -592,7 +592,7 @@ impl Scope {
     pub fn validate(&self) -> Vec<ScopeError> {
         let mut errs = Vec::new();
 
-        if self.prefix > 32 {
+        if self.prefix == 0 || self.prefix > 32 {
             errs.push(ScopeError::BadPrefix(self.prefix));
             // 后面的检查都依赖掩码，前缀不合法就没法继续
             return errs;

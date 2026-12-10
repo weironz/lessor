@@ -1573,3 +1573,64 @@ fn zero_requested_lease_falls_back_to_scope_default_and_relayed_inform_replies_t
     let reply = handle(&rc, &mut t, &inf, ctx(10)).reply().unwrap().clone();
     assert_eq!(reply.dest, ReplyDest::Relay(Ipv4Addr::new(10, 50, 0, 1)));
 }
+
+#[test]
+fn reservation_hostname_is_sent_as_option_12_and_renewal_preserves_metadata() {
+    let mut s = lab_scope();
+    s.reservations.push(Reservation {
+        client: ClientId::Mac(MacAddr(mac(1))),
+        ip: ip(50),
+        hostname: Some("b200-node01".into()),
+        boot: None,
+    });
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    // 首次 REQUEST 携带 vendor_class，不带 Option 12
+    let mut r1 = request_selecting(1, ip(50), SERVER);
+    r1.opts_mut().insert(DhcpOption::ClassIdentifier(
+        b"HTTPClient:Arch:00016:UNDI:003001".to_vec(),
+    ));
+    let ack1 = handle(&c, &mut t, &r1, ctx(10)).reply().unwrap().clone();
+    assert_eq!(
+        ack1.msg.opts().get(OptionCode::Hostname),
+        Some(&DhcpOption::Hostname("b200-node01".into())),
+        "静态保留配置了 hostname 时应下发 Option 12"
+    );
+
+    // 续租请求省略 Option 12 与 Option 60，租约上的 hostname 与 vendor_class 应保留
+    let mut renew = req(MessageType::Request, 1);
+    renew.set_ciaddr(ip(50));
+    let ack2 = handle(&c, &mut t, &renew, ctx(1800))
+        .reply()
+        .unwrap()
+        .clone();
+    assert_eq!(msg_type(&ack2.msg), MessageType::Ack);
+    let lease = t.get_by_ip(SID, ip(50)).unwrap();
+    assert_eq!(lease.hostname.as_deref(), Some("b200-node01"));
+    assert_eq!(
+        lease.vendor_class.as_deref(),
+        Some("HTTPClient:Arch:00016:UNDI:003001")
+    );
+}
+
+#[test]
+fn direct_client_moving_subnets_with_stale_ciaddr_gets_nak_on_receiving_scope() {
+    let s1 = lab_scope(); // 192.168.88.0/24 (direct, server 192.168.88.1)
+    let mut s2 = Scope::new(2, "nic2", Ipv4Addr::new(10, 40, 0, 0), 24);
+    s2.pools =
+        vec![Range::new(Ipv4Addr::new(10, 40, 0, 10), Ipv4Addr::new(10, 40, 0, 20)).unwrap()];
+    s2.lease_secs = 3600;
+    s2.offer_secs = 30;
+
+    let c = ServerConfig::new(vec![s1, s2]);
+    let mut t = MemoryStore::new();
+
+    // 机器原在 nic2 (10.40.0.10)，插到 nic1 (SERVER = 192.168.88.1) 发 REBINDING REQUEST
+    let mut rebind = req(MessageType::Request, 1);
+    rebind.set_ciaddr(Ipv4Addr::new(10, 40, 0, 10));
+    let out = handle(&c, &mut t, &rebind, ctx(100));
+    let reply = out.reply().expect("应命中收包网卡所属直连作用域并回 NAK");
+    assert_eq!(reply.scope_id, ScopeId(1));
+    assert_eq!(msg_type(&reply.msg), MessageType::Nak);
+}

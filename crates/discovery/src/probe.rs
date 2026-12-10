@@ -315,10 +315,16 @@ async fn probe_icmp_hosts(
     bind: Option<Ipv4Addr>,
     timeout: Duration,
 ) -> HashMap<Ipv4Addr, u32> {
+    const MAX_ICMP_CONCURRENCY: usize = 64;
     let timeout_ms = timeout.as_millis().clamp(50, 10_000) as u32;
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_ICMP_CONCURRENCY));
     let mut set = JoinSet::new();
     for &ip in targets {
-        set.spawn_blocking(move || (ip, windows_icmp_ping(ip, bind, timeout_ms)));
+        let permit = sem.clone().acquire_owned().await;
+        set.spawn_blocking(move || {
+            let _permit = permit;
+            (ip, windows_icmp_ping(ip, bind, timeout_ms))
+        });
     }
     let mut hits = HashMap::new();
     while let Some(res) = set.join_next().await {
