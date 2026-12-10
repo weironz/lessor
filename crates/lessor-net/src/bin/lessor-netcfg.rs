@@ -105,27 +105,35 @@ fn list() -> Result<(), NetError> {
         } else {
             "无地址"
         };
-        println!("  {}{}  {:<6}  {}", i.name, " ".repeat(pad), mark, addrs);
+        let mark_pad = 6usize.saturating_sub(display_width(mark));
+        println!(
+            "  {}{}  {}{}  {}",
+            i.name,
+            " ".repeat(pad),
+            mark,
+            " ".repeat(mark_pad),
+            addrs
+        );
     }
     Ok(())
 }
 
-fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), NetError> {
+fn parse_cidr(iface: &str, s: &str) -> Result<(Ipv4Addr, u8), NetError> {
     let bad = || NetError::Configure {
-        iface: String::new(),
-        detail: format!("地址应写成 192.168.88.1/24 的形式，收到 {s}"),
+        iface: iface.to_owned(),
+        detail: format!("地址应写成 192.168.88.1/24 的形式（前缀 1-32），收到 {s}"),
     };
     let (addr, prefix) = s.split_once('/').ok_or_else(bad)?;
     let addr: Ipv4Addr = addr.trim().parse().map_err(|_| bad())?;
     let prefix: u8 = prefix.trim().parse().map_err(|_| bad())?;
-    if prefix > 32 {
+    if prefix == 0 || prefix > 32 {
         return Err(bad());
     }
     Ok((addr, prefix))
 }
 
 fn set(iface: &str, cidr: &str) -> Result<(), NetError> {
-    let (addr, prefix) = parse_cidr(cidr)?;
+    let (addr, prefix) = parse_cidr(iface, cidr)?;
     set_static(iface, addr, prefix)?;
     println!("已把 {iface} 设为 {addr}/{prefix}");
     println!();
@@ -159,11 +167,18 @@ mod tests {
     #[test]
     fn cidr_parses_and_rejects_nonsense() {
         assert_eq!(
-            parse_cidr("192.168.88.1/24").unwrap(),
+            parse_cidr("eth0", "192.168.88.1/24").unwrap(),
             (Ipv4Addr::new(192, 168, 88, 1), 24)
         );
-        assert!(parse_cidr("192.168.88.1").is_err(), "缺前缀应拒绝");
-        assert!(parse_cidr("192.168.88.1/33").is_err(), "前缀越界应拒绝");
-        assert!(parse_cidr("不是地址/24").is_err());
+        assert!(parse_cidr("eth0", "192.168.88.1").is_err(), "缺前缀应拒绝");
+        assert!(
+            parse_cidr("eth0", "192.168.88.1/0").is_err(),
+            "前缀 0 应拒绝"
+        );
+        assert!(
+            parse_cidr("eth0", "192.168.88.1/33").is_err(),
+            "前缀越界应拒绝"
+        );
+        assert!(parse_cidr("eth0", "不是地址/24").is_err());
     }
 }

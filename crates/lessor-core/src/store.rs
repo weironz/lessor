@@ -99,15 +99,6 @@ pub trait LeaseStore {
     /// 删作用域时必须一并清掉 —— 留着会让"已用"统计和界面出现
     /// 指向不存在作用域的幽灵记录。
     fn clear_scope(&mut self, scope: ScopeId) -> usize;
-
-    /// 该地址此刻能否给这个客户端用。默认实现对所有存储都适用。
-    fn usable_by(&self, scope: ScopeId, ip: Ipv4Addr, client: &ClientId, now: UnixTime) -> bool {
-        match self.get_by_ip(scope, ip) {
-            None => true,
-            Some(l) if &l.client == client => l.state != LeaseState::Declined,
-            Some(l) => l.is_available_for_others(now),
-        }
-    }
 }
 
 /// 内存实现，双向索引。
@@ -235,6 +226,11 @@ impl LeaseStore for MemoryStore {
         }
 
         let key = (scope, lease.client.clone());
+        if lease.state == LeaseState::Declined {
+            // DECLINE 隔离某地址时，不能覆盖或删除该客户端在其他地址上持有的有效租约。
+            self.leases.insert((scope, lease.ip), lease);
+            return;
+        }
         if let Some(prev_ip) = self.index.get(&key).copied()
             && prev_ip != lease.ip
             && let Some(old) = self.leases.get(&(scope, prev_ip))
@@ -281,8 +277,8 @@ impl LeaseStore for MemoryStore {
         let stale: Vec<(ScopeId, Ipv4Addr)> = self
             .leases
             .values()
-            // Declined 要留到隔离期满，否则会被立刻重新分配出去
-            .filter(|l| l.is_expired(now) && l.state != LeaseState::Declined)
+            // Declined 的 expires_at 本身就是隔离期截止时间，期满后即可回收
+            .filter(|l| l.is_expired(now))
             .map(|l| (l.scope_id, l.ip))
             .collect();
         for (scope, ip) in &stale {
@@ -359,23 +355,29 @@ where
     });
 
     // 保留限制地址选择，但不能覆盖另一个客户端已经获得的租期。
-    // 当同一硬件 MAC 切换客户端标识（如 UEFI → systemd-networkd DUID）
-    // 命中同一保留时，允许接管原 MAC 持有的保留地址并清理旧租约。
+    // 当作用域允许 hw-address 匹配时，同一硬件 MAC 切换客户端标识（如 UEFI →
+    // systemd-networkd DUID）命中同一保留可接管原 MAC 持有的保留地址并清理旧租约。
     if let Some(res) = scope.reservation_for(client, hw) {
         let ip = res.ip;
+        let takeover_mac = scope
+            .reservation_identifiers
+            .contains(&crate::scope::ReservationIdentifier::HwAddress)
+            .then_some(hw)
+            .flatten();
         return Ok((request.accepts(ip)
-            && store.try_claim_for_reservation(make_lease(ip), now, hw)?)
+            && store.try_claim_for_reservation(make_lease(ip), now, takeover_mac)?)
         .then_some(Allocation {
             ip,
             source: AllocSource::Reservation,
         }));
     }
 
+    // 到此处说明该客户端未命中任何静态保留，因此所有已登记保留 IP 均不可分配给它。
     // 续用原有地址。重发 OFFER 要保留已 ACK 的租期，REQUEST 才提交新租期。
     if let Some(existing) = store.try_get_by_client(sid, client)?
         && existing.state != LeaseState::Declined
         && scope.is_poolable(existing.ip)
-        && !scope.is_reserved_for_other(existing.ip, client, hw)
+        && !scope.is_reserved_ip(existing.ip)
     {
         let ip = existing.ip;
         if !request.accepts(ip) {
@@ -395,7 +397,7 @@ where
     };
     if let Some(want) = requested
         && scope.is_poolable(want)
-        && !scope.is_reserved_for_other(want, client, hw)
+        && !scope.is_reserved_ip(want)
         && !store.is_occupied_elsewhere(want)
         && store.try_claim(make_lease(want), now)?
     {
@@ -408,8 +410,10 @@ where
     if matches!(request, AddressRequest::Request(_)) {
         return Ok(None);
     }
+    let reserved_ips: std::collections::HashSet<Ipv4Addr> =
+        scope.reservations.iter().map(|r| r.ip).collect();
     for ip in scope.poolable_addrs() {
-        if !scope.is_reserved_for_other(ip, client, hw)
+        if !reserved_ips.contains(&ip)
             && !store.is_occupied_elsewhere(ip)
             && store.try_claim(make_lease(ip), now)?
         {
@@ -630,17 +634,22 @@ mod tests {
     }
 
     #[test]
-    fn reap_clears_expired_but_keeps_declined() {
+    fn reap_clears_expired_and_keeps_active_declined_until_quarantine_ends() {
         let mut t = MemoryStore::new();
         t.insert(bound(ip(10), &client(1), 100));
-        let mut d = bound(ip(11), &client(2), 100);
+        let mut d = bound(ip(11), &client(2), 999);
         d.state = LeaseState::Declined;
         t.insert(d);
         assert_eq!(t.reap(500), 1);
         assert!(t.get_by_ip(ScopeId(1), ip(10)).is_none());
         assert!(
             t.get_by_ip(ScopeId(1), ip(11)).is_some(),
-            "Declined 要留到隔离期满"
+            "Declined 在隔离期未满前不能被回收"
+        );
+        assert_eq!(t.reap(1000), 1);
+        assert!(
+            t.get_by_ip(ScopeId(1), ip(11)).is_none(),
+            "Declined 隔离期满后应当被回收"
         );
     }
 

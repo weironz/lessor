@@ -121,7 +121,17 @@ pub async fn sweep(
         }
         match tokio::time::timeout(left, sock.recv_from(&mut buf)).await {
             Err(_) => break,
-            Ok(Err(_)) => continue,
+            Ok(Err(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Ok(Err(_)) => break,
             Ok(Ok((n, from))) => {
                 let IpAddr::V4(addr) = from.ip() else {
                     continue;

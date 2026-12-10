@@ -225,8 +225,6 @@ fn request_selecting_another_server_releases_our_offer() {
 fn request_for_foreign_subnet_gets_nak() {
     let (c, mut t) = (cfg(), MemoryStore::new());
     // 地址不在本子网，但报文本身是从本网段收到的
-    let m = request_selecting(1, Ipv4Addr::new(192, 168, 88, 250), SERVER);
-    let _ = m;
     let mut m = req(MessageType::Request, 1);
     m.opts_mut()
         .insert(DhcpOption::RequestedIpAddress(Ipv4Addr::new(10, 9, 9, 9)));
@@ -1508,4 +1506,70 @@ fn reservations_outside_pool_and_pool_isolation_work_together() {
         handle(&c, &mut t, &d4, ctx(12)).drop_reason(),
         Some(DropReason::PoolExhausted)
     );
+}
+
+#[test]
+fn decline_rejects_foreign_server_out_of_subnet_and_other_clients_bound_lease() {
+    let (c, mut t) = (cfg(), MemoryStore::new());
+    t.insert(bound(ip(10), 1, 9999));
+
+    // 1. 指定了别的 ServerIdentifier -> 忽略
+    let mut d_other_srv = req(MessageType::Decline, 2);
+    d_other_srv
+        .opts_mut()
+        .insert(DhcpOption::RequestedIpAddress(ip(11)));
+    d_other_srv
+        .opts_mut()
+        .insert(DhcpOption::ServerIdentifier(Ipv4Addr::new(
+            192, 168, 88, 254,
+        )));
+    assert_eq!(
+        handle(&c, &mut t, &d_other_srv, ctx(10)).drop_reason(),
+        Some(DropReason::ChoseAnotherServer)
+    );
+
+    // 2. 跨子网地址 -> 拒绝
+    let mut d_foreign = req(MessageType::Decline, 2);
+    d_foreign
+        .opts_mut()
+        .insert(DhcpOption::RequestedIpAddress(Ipv4Addr::new(10, 0, 0, 5)));
+    assert_eq!(
+        handle(&c, &mut t, &d_foreign, ctx(10)).drop_reason(),
+        Some(DropReason::DeclineNotOwned)
+    );
+
+    // 3. 伪造 DECLINE 攻击别人活跃 Bound 租约 -> 拒绝且保留原主租约
+    let mut d_spoof = req(MessageType::Decline, 2);
+    d_spoof
+        .opts_mut()
+        .insert(DhcpOption::RequestedIpAddress(ip(10)));
+    assert_eq!(
+        handle(&c, &mut t, &d_spoof, ctx(10)).drop_reason(),
+        Some(DropReason::DeclineNotOwned)
+    );
+    assert_eq!(t.get_by_ip(SID, ip(10)).unwrap().state, LeaseState::Bound);
+}
+
+#[test]
+fn zero_requested_lease_falls_back_to_scope_default_and_relayed_inform_replies_to_relay() {
+    let (c, mut t) = (cfg(), MemoryStore::new());
+    let mut d = req(MessageType::Discover, 1);
+    d.opts_mut().insert(DhcpOption::AddressLeaseTime(0));
+    let o = handle(&c, &mut t, &d, ctx(10)).reply().unwrap().clone();
+    assert_eq!(
+        o.msg.opts().get(OptionCode::AddressLeaseTime),
+        Some(&DhcpOption::AddressLeaseTime(lab_scope().lease_secs))
+    );
+
+    let mut relay_scope = lab_scope();
+    relay_scope.subnet = Ipv4Addr::new(10, 50, 0, 0);
+    relay_scope.pools =
+        vec![Range::new(Ipv4Addr::new(10, 50, 0, 10), Ipv4Addr::new(10, 50, 0, 20)).unwrap()];
+    relay_scope.router = Some(Ipv4Addr::new(10, 50, 0, 1));
+    relay_scope.via_relay = true;
+    let rc = ServerConfig::new(vec![relay_scope]);
+    let mut inf = req(MessageType::Inform, 1);
+    inf.set_giaddr(Ipv4Addr::new(10, 50, 0, 1));
+    let reply = handle(&rc, &mut t, &inf, ctx(10)).reply().unwrap().clone();
+    assert_eq!(reply.dest, ReplyDest::Relay(Ipv4Addr::new(10, 50, 0, 1)));
 }

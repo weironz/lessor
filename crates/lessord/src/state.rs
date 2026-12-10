@@ -137,6 +137,7 @@ pub fn drop_reason_text(r: DropReason) -> &'static str {
         DropReason::StorageUnavailable => "租约存储不可用，等待客户端重试",
         DropReason::ChoseAnotherServer => "客户端选了别的服务器",
         DropReason::DeclineWithoutAddress => "DECLINE 缺少 option 50",
+        DropReason::DeclineNotOwned => "DECLINE 的地址不在本作用域或已被他人持有",
         DropReason::ReleaseWithoutAddress => "RELEASE 缺少 ciaddr",
         DropReason::ReleaseNotOwned => "RELEASE 的地址不属于该客户端",
         DropReason::BootClientBlocked => {
@@ -218,15 +219,6 @@ impl LeaseStore for StoreWithProbe {
     fn clear_scope(&mut self, scope: ScopeId) -> usize {
         self.store.clear_scope(scope)
     }
-    fn usable_by(
-        &self,
-        scope: ScopeId,
-        ip: Ipv4Addr,
-        client: &lessor_core::ClientId,
-        now: UnixTime,
-    ) -> bool {
-        self.store.usable_by(scope, ip, client, now)
-    }
     fn is_occupied_elsewhere(&self, ip: Ipv4Addr) -> bool {
         self.occupied.is_taken(ip)
     }
@@ -306,18 +298,6 @@ impl LeaseStore for Store {
         match self {
             Self::Memory(s) => s.clear_scope(scope),
             Self::Sqlite(s) => s.clear_scope(scope),
-        }
-    }
-    fn usable_by(
-        &self,
-        scope: ScopeId,
-        ip: Ipv4Addr,
-        client: &lessor_core::ClientId,
-        now: UnixTime,
-    ) -> bool {
-        match self {
-            Self::Memory(s) => s.usable_by(scope, ip, client, now),
-            Self::Sqlite(s) => s.usable_by(scope, ip, client, now),
         }
     }
 }
@@ -494,9 +474,11 @@ pub struct AppState {
     lease_probes: Arc<RwLock<HashMap<(ScopeId, Ipv4Addr), LeaseReachability>>>,
     /// 结构化 DHCP 事务环形缓冲（最新记录在队尾）。
     logs: Arc<RwLock<VecDeque<DhcpLogEntry>>>,
-    /// 防抖代际号：短时间内连续 ACK（如同一台 B200 的 BMC + HMC 同时拿地址）
-    /// 合并成一轮探测。
-    probe_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// 串行化发现缓存落盘，防止并发写入踩坏临时文件或旧快照覆盖新快照。
+    discovery_persist_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 按作用域隔离的防抖代际号：短时间内连续 ACK（如同一台 B200 的 BMC + HMC 同时拿地址）
+    /// 合并成一轮探测，同时不同作用域之间互不取消。
+    probe_gen: Arc<std::sync::Mutex<HashMap<ScopeId, u64>>>,
     /// 是否在 ACK / 链路变化后自动发起单作用域快速在线探测。
     /// 默认关闭，保证单测与 `--no-probe` / `--observe` 下零主动发包。
     auto_probe: bool,
@@ -554,7 +536,6 @@ pub struct ScopeStatus {
     pub pool_start: Option<Ipv4Addr>,
     pub pool_end: Option<Ipv4Addr>,
     pub router: Option<Ipv4Addr>,
-    #[serde(default)]
     pub dns: Vec<Ipv4Addr>,
     pub lease_secs: u32,
     /// 本机在该网段上的地址。经中继服务的网段这里是 `None` ——
@@ -568,7 +549,7 @@ pub struct ScopeStatus {
     pub via_relay: bool,
     /// 网络引导参数。界面上的摘要据此显示 —— 只写不能读的话，
     /// 改一个 URL 就得把整块重填一遍。
-    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub boot: Option<lessor_core::BootConfig>,
     pub boot_policy: lessor_core::BootPolicy,
 }
@@ -668,7 +649,8 @@ impl AppState {
             occupied,
             lease_probes: Arc::new(RwLock::new(HashMap::new())),
             logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
-            probe_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            discovery_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            probe_gen: Arc::new(std::sync::Mutex::new(HashMap::new())),
             auto_probe: false,
             capture: None,
             observe: false,
@@ -759,9 +741,10 @@ impl AppState {
 
     /// 原子写入设备发现状态。发现失败不影响 DHCP；下次扫描会再写一次。
     async fn persist_discoveries(&self) {
-        let Some(path) = &self.discovery_path else {
+        let Some(path) = self.discovery_path.clone() else {
             return;
         };
+        let _guard = self.discovery_persist_lock.lock().await;
         let g = self.inner.read().await;
         let cache = DiscoveryCacheFile {
             discoveries: g
@@ -775,15 +758,23 @@ impl AppState {
                 .collect(),
         };
         drop(g);
-        let Ok(text) = serde_json::to_string_pretty(&cache) else {
+        let Ok(bytes) = serde_json::to_vec_pretty(&cache) else {
             tracing::error!("发现缓存无法序列化，改动没有写回");
             return;
         };
-        let tmp = path.with_extension("json.tmp");
-        if let Err(e) = std::fs::write(&tmp, text.as_bytes())
-            .and_then(|()| std::fs::rename(&tmp, path.as_ref()))
+        let write_path = path.to_path_buf();
+        match tokio::task::spawn_blocking(move || {
+            crate::config::write_file_atomic(&write_path, &bytes)
+        })
+        .await
         {
-            tracing::error!(path = %path.display(), error = %e, "发现缓存写回失败");
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::error!(path = %path.display(), error = %e, "发现缓存写回失败");
+            }
+            Err(e) => {
+                tracing::error!(path = %path.display(), error = %e, "发现缓存写入任务异常中止");
+            }
         }
     }
 
@@ -973,14 +964,22 @@ impl AppState {
     /// 同一台 B200 上电或插线时，主板 BMC 和 HMC 往往会在几百毫秒内先后拿完
     /// 地址；合并成一次探测既减少冗余包，又能顺便把已拔掉的旧机器标成离线。
     pub fn schedule_scope_probe(&self, scope_id: ScopeId, delay: std::time::Duration) {
-        let token = self
-            .probe_gen
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+        let token = {
+            let mut gens = self.probe_gen.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = gens.entry(scope_id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
         let state = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            if state.probe_gen.load(std::sync::atomic::Ordering::SeqCst) != token {
+            let current = state
+                .probe_gen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&scope_id)
+                .copied();
+            if current != Some(token) {
                 return;
             }
             let _ = state
@@ -1007,27 +1006,29 @@ impl AppState {
         }
         let mac_filter = mac.map(str::trim).filter(|s| !s.is_empty());
         let parsed_mac = mac_filter.and_then(|s| s.parse::<lessor_core::MacAddr>().ok());
+        let parsed_mac_str = parsed_mac.map(|m| m.to_string());
         let mac_sub = mac_filter.map(|s| s.to_ascii_lowercase());
 
         let logs = self.logs.read().await;
         logs.iter()
             .rev()
             .filter(|entry| scope_id.is_none_or(|want| entry.scope_id == Some(want)))
-            .filter(|entry| match (parsed_mac, mac_sub.as_deref()) {
-                (Some(want), _) => {
-                    entry.mac == Some(want)
-                        || entry.client_id.eq_ignore_ascii_case(&want.to_string())
-                }
-                (None, Some(sub)) => {
-                    entry.mac.is_some_and(|m| m.to_string().contains(sub))
-                        || entry.client_id.to_ascii_lowercase().contains(sub)
-                        || entry
-                            .opt61
-                            .as_deref()
-                            .is_some_and(|o| o.to_ascii_lowercase().contains(sub))
-                }
-                (None, None) => true,
-            })
+            .filter(
+                |entry| match (parsed_mac, parsed_mac_str.as_deref(), mac_sub.as_deref()) {
+                    (Some(want), Some(want_str), _) => {
+                        entry.mac == Some(want) || entry.client_id.eq_ignore_ascii_case(want_str)
+                    }
+                    (_, _, Some(sub)) => {
+                        entry.mac.is_some_and(|m| m.to_string().contains(sub))
+                            || entry.client_id.to_ascii_lowercase().contains(sub)
+                            || entry
+                                .opt61
+                                .as_deref()
+                                .is_some_and(|o| o.to_ascii_lowercase().contains(sub))
+                    }
+                    _ => true,
+                },
+            )
             .take(max_items)
             .cloned()
             .collect()
@@ -1093,7 +1094,6 @@ impl AppState {
             });
         }
 
-        let checked_at = now();
         let mut updates: Vec<(ScopeId, discovery::Reachability)> = Vec::new();
         while let Some(res) = jobs.join_next().await {
             if let Ok((sid, list)) = res {
@@ -1102,13 +1102,22 @@ impl AppState {
                 }
             }
         }
+        let checked_at = now();
 
-        let valid_keys: std::collections::HashSet<(ScopeId, Ipv4Addr)> =
-            all_leases.iter().map(|l| (l.scope_id, l.ip)).collect();
+        // 重新从存储取有效租约键集合，避免清掉探测期间刚完成 ACK 的新租约在线状态
+        let valid_keys: std::collections::HashSet<(ScopeId, Ipv4Addr)> = self
+            .leases()
+            .await
+            .into_iter()
+            .map(|l| (l.scope_id, l.ip))
+            .collect();
         {
             let mut probes = self.lease_probes.write().await;
             probes.retain(|k, _| valid_keys.contains(k));
             for (sid, item) in updates {
+                if !valid_keys.contains(&(sid, item.ip)) {
+                    continue;
+                }
                 probes.insert(
                     (sid, item.ip),
                     LeaseReachability {
@@ -1252,8 +1261,7 @@ impl AppState {
         self.emit(Event::DevicesChanged);
     }
 
-    /// 已缓存的发现结果以及同作用域的租约，用于 API 把“BMC 确认信号”
-    /// 与 DHCP 分配记录关联起来。
+    #[cfg(test)]
     pub async fn discovered_devices(&self, id: ScopeId) -> Option<(CachedDiscovery, Vec<Lease>)> {
         let g = self.inner.read().await;
         let discovery = g.discoveries.get(&id)?.clone();
@@ -1321,46 +1329,116 @@ impl AppState {
             .collect()
     }
 
-    pub async fn scope_status(&self) -> Vec<ScopeStatus> {
+    /// 一次快照取出所有（或单个）作用域元数据、发现缓存和租约，
+    /// 供 `/api/v1/devices` 与 `/api/v1/scopes/{id}/devices` 避免 N×(N+1) 次状态查询与网卡枚举。
+    pub async fn discovery_snapshot(
+        &self,
+        scope_id: Option<ScopeId>,
+    ) -> Vec<(
+        lessor_core::Scope,
+        Option<Ipv4Addr>,
+        Option<CachedDiscovery>,
+        Vec<Lease>,
+    )> {
         let g = self.inner.read().await;
-        let t = now();
+        let all_leases = g.store.all();
+        let mut leases_by_scope: HashMap<ScopeId, Vec<Lease>> = HashMap::new();
+        for lease in all_leases {
+            if scope_id.is_none_or(|want| lease.scope_id == want) {
+                leases_by_scope
+                    .entry(lease.scope_id)
+                    .or_default()
+                    .push(lease);
+            }
+        }
         g.server
             .scopes
             .iter()
+            .filter(|s| scope_id.is_none_or(|want| s.id == want))
             .map(|s| {
                 let server_ip = g
                     .listeners
                     .iter()
                     .find(|l| s.contains(l.server_ip))
                     .map(|l| l.server_ip);
-                // 查询失败时不能武断地报"地址消失"：这台机器可能只是暂时
-                // 无法枚举网卡。只有明确找不到该地址才在界面上报警。
-                let listener_present = server_ip.is_some_and(|ip| {
-                    lessor_net::interface_with_address(ip).map_or(true, |found| found.is_some())
-                });
-                ScopeStatus {
-                    id: s.id,
-                    name: s.name.clone(),
-                    enabled: s.enabled,
-                    subnet: s.subnet,
-                    prefix: s.prefix,
-                    capacity: s.capacity(),
-                    used: g.store.store.used_in(s.id, t),
-                    reservations: s.reservations.len(),
-                    reservation_identifiers: s.reservation_identifiers.clone(),
-                    pool_start: s.pools.first().map(|pool| pool.start),
-                    pool_end: s.pools.first().map(|pool| pool.end),
-                    router: s.router,
-                    dns: s.dns.clone(),
-                    lease_secs: s.lease_secs,
-                    server_ip,
-                    listener_present,
-                    via_relay: s.via_relay,
-                    boot: s.boot.clone(),
-                    boot_policy: s.boot_policy,
-                }
+                let discovery = g.discoveries.get(&s.id).cloned();
+                let leases = leases_by_scope.remove(&s.id).unwrap_or_default();
+                (s.clone(), server_ip, discovery, leases)
             })
             .collect()
+    }
+
+    /// 检查给定本机监听地址是否仍在当前配置中（`patch_scope` 移除旧监听器后用于优雅退出旧任务）。
+    pub async fn has_listener(&self, server_ip: Ipv4Addr) -> bool {
+        self.inner
+            .read()
+            .await
+            .listeners
+            .iter()
+            .any(|l| l.server_ip == server_ip)
+    }
+
+    pub async fn scope_status(&self) -> Vec<ScopeStatus> {
+        // 先在读锁内快速拍完作用域与占用计数，释放锁后再在阻塞线程池枚举一次网卡，
+        // 避免在持锁期间做 N 次同步系统调用阻塞 DHCP 收包路径。
+        let mut rows: Vec<ScopeStatus> = {
+            let g = self.inner.read().await;
+            let t = now();
+            g.server
+                .scopes
+                .iter()
+                .map(|s| {
+                    let server_ip = g
+                        .listeners
+                        .iter()
+                        .find(|l| s.contains(l.server_ip))
+                        .map(|l| l.server_ip);
+                    ScopeStatus {
+                        id: s.id,
+                        name: s.name.clone(),
+                        enabled: s.enabled,
+                        subnet: s.subnet,
+                        prefix: s.prefix,
+                        capacity: s.capacity(),
+                        used: g.store.store.used_in(s.id, t),
+                        reservations: s.reservations.len(),
+                        reservation_identifiers: s.reservation_identifiers.clone(),
+                        pool_start: s.pools.first().map(|pool| pool.start),
+                        pool_end: s.pools.first().map(|pool| pool.end),
+                        router: s.router,
+                        dns: s.dns.clone(),
+                        lease_secs: s.lease_secs,
+                        server_ip,
+                        listener_present: false,
+                        via_relay: s.via_relay,
+                        boot: s.boot.clone(),
+                        boot_policy: s.boot_policy,
+                    }
+                })
+                .collect()
+        };
+
+        if rows.iter().any(|r| r.server_ip.is_some()) {
+            let local_ips: Option<std::collections::HashSet<Ipv4Addr>> =
+                tokio::task::spawn_blocking(lessor_net::interfaces)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|ifaces| {
+                        ifaces
+                            .into_iter()
+                            .flat_map(|i| i.ipv4.into_iter().map(|c| c.addr))
+                            .collect()
+                    });
+            for row in &mut rows {
+                row.listener_present = row.server_ip.is_some_and(|ip| {
+                    // 枚举网卡失败时不武断报警，仅明确找不到该地址才标 false
+                    local_ips.as_ref().is_none_or(|set| set.contains(&ip))
+                });
+            }
+        }
+
+        rows
     }
 
     /// Prometheus 文本格式的指标。
@@ -1422,13 +1500,26 @@ impl AppState {
         );
 
         // 按作用域的容量与占用 —— 告警最常用的就是"池要满了"
+        let escape_label = |v: &str| {
+            let mut out = String::with_capacity(v.len());
+            for ch in v.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    other => out.push(other),
+                }
+            }
+            out
+        };
         let _ = writeln!(out, "# HELP lessor_scope_capacity 作用域可分配地址总数");
         let _ = writeln!(out, "# TYPE lessor_scope_capacity gauge");
         for s in &scopes {
             let _ = writeln!(
                 out,
-                "lessor_scope_capacity{{scope=\"{}\"}} {}",
-                s.name.replace('"', "'"),
+                "lessor_scope_capacity{{scope_id=\"{}\",scope=\"{}\"}} {}",
+                s.id.0,
+                escape_label(&s.name),
                 s.capacity
             );
         }
@@ -1437,8 +1528,9 @@ impl AppState {
         for s in &scopes {
             let _ = writeln!(
                 out,
-                "lessor_scope_used{{scope=\"{}\"}} {}",
-                s.name.replace('"', "'"),
+                "lessor_scope_used{{scope_id=\"{}\",scope=\"{}\"}} {}",
+                s.id.0,
+                escape_label(&s.name),
                 s.used
             );
         }
@@ -1447,42 +1539,58 @@ impl AppState {
 
     pub async fn readiness(&self) -> crate::health::Readiness {
         use crate::health::{ListenerHealth, Readiness};
-        let g = self.inner.read().await;
-        let enabled: Vec<_> = g
-            .server
-            .scopes
-            .iter()
-            .filter(|scope| scope.enabled)
-            .collect();
-        // Remote scopes can receive traffic through any configured listener.
-        let listeners: Vec<_> = g
-            .listeners
-            .iter()
-            .map(|l| ListenerHealth {
-                server_ip: l.server_ip,
-                bound: self.bound_listeners.contains(l.server_ip),
-                required: enabled
-                    .iter()
-                    .any(|s| s.via_relay || s.contains(l.server_ip)),
-            })
-            .collect();
-        let (lease_store, writable) = match &g.store.store {
-            Store::Memory(_) => ("memory", true),
-            Store::Sqlite(db) => ("sqlite", db.check_writable()),
+        let (enabled_count, all_direct_have_listener, listeners, lease_store, sqlite_handle) = {
+            let g = self.inner.read().await;
+            let enabled: Vec<_> = g
+                .server
+                .scopes
+                .iter()
+                .filter(|scope| scope.enabled)
+                .collect();
+            // Remote scopes can receive traffic through any configured listener.
+            let listeners: Vec<_> = g
+                .listeners
+                .iter()
+                .map(|l| ListenerHealth {
+                    server_ip: l.server_ip,
+                    bound: self.bound_listeners.contains(l.server_ip),
+                    required: enabled
+                        .iter()
+                        .any(|s| s.via_relay || s.contains(l.server_ip)),
+                })
+                .collect();
+            let all_direct_have_listener = enabled
+                .iter()
+                .all(|s| s.via_relay || listeners.iter().any(|l| s.contains(l.server_ip)));
+            let (lease_store, sqlite_handle) = match &g.store.store {
+                Store::Memory(_) => ("memory", None),
+                Store::Sqlite(db) => ("sqlite", Some(db.clone())),
+            };
+            (
+                enabled.len(),
+                all_direct_have_listener,
+                listeners,
+                lease_store,
+                sqlite_handle,
+            )
+        };
+        let writable = match sqlite_handle {
+            None => true,
+            Some(db) => tokio::task::spawn_blocking(move || db.check_writable())
+                .await
+                .unwrap_or(false),
         };
         let ready = !self.observe
             && writable
-            && !enabled.is_empty()
+            && enabled_count > 0
             && !listeners.is_empty()
             && listeners.iter().all(|l| !l.required || l.bound)
-            && enabled
-                .iter()
-                .all(|s| s.via_relay || listeners.iter().any(|l| s.contains(l.server_ip)));
+            && all_direct_have_listener;
         let last_lease_error_at = Counters::get(&self.counters.last_lease_error_at);
         Readiness {
             ready,
             observing: self.observe,
-            enabled_scopes: enabled.len(),
+            enabled_scopes: enabled_count,
             listeners,
             lease_store,
             writable,
@@ -1496,31 +1604,27 @@ impl AppState {
         (g.server.scopes.clone(), g.listeners.clone())
     }
 
-    /// 某个作用域里已经发出去的地址。探测只扫还没分出去的。
-    pub async fn leased_ips(&self, scope: ScopeId) -> std::collections::HashSet<Ipv4Addr> {
-        let g = self.inner.read().await;
-        g.store
-            .all()
-            .into_iter()
-            .filter(|l| l.scope_id == scope)
-            .map(|l| l.ip)
-            .collect()
-    }
-
     pub async fn listeners(&self) -> Vec<Listener> {
         let mut listeners = self.inner.read().await.listeners.clone();
-        // `iface` 是配置中的可选项，且只有 Linux 会把它传给
-        // SO_BINDTODEVICE。Windows 按本机 IP 绑定 UDP socket，因此旧配置
-        // 常常没有这个字段；对 API 补全实际归属网卡，避免界面误报“未绑定”。
+        if listeners.iter().all(|l| l.iface.is_some()) {
+            return listeners;
+        }
+        // 一次性在阻塞线程中枚举网卡并按 IP 反查归属网卡，避免逐个阻塞异步线程。
+        let ifaces = tokio::task::spawn_blocking(lessor_net::interfaces)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         for listener in &mut listeners {
             if listener.iface.is_none() {
-                #[cfg(target_os = "linux")]
+                let mut owners = ifaces
+                    .iter()
+                    .filter(|i| i.ipv4.iter().any(|c| c.addr == listener.server_ip))
+                    .map(|i| i.name.as_str());
+                if let Some(first) = owners.next()
+                    && (cfg!(not(target_os = "linux")) || owners.next().is_none())
                 {
-                    listener.iface = listener.linux_iface().ok();
-                }
-                #[cfg(not(target_os = "linux"))]
-                if let Ok(Some(iface)) = lessor_net::interface_with_address(listener.server_ip) {
-                    listener.iface = Some(iface.name);
+                    listener.iface = Some(first.to_owned());
                 }
             }
         }
@@ -1570,10 +1674,32 @@ impl AppState {
                 .exclusions
                 .push(lessor_core::Range::new(server_ip, server_ip).expect("单地址范围总是有效"));
         }
-        problems.extend(scope.validate().iter().map(ToString::to_string));
-        problems.extend(scope.boot_problems());
         let mut listeners = g.listeners.clone();
         listeners.extend(listener_to_start.iter().cloned());
+        if !scope.via_relay {
+            let matching_ips: Vec<Ipv4Addr> = listeners
+                .iter()
+                .filter(|l| scope.contains(l.server_ip))
+                .map(|l| l.server_ip)
+                .collect();
+            for ip in matching_ips {
+                if scope.pools.iter().any(|r| r.contains(ip))
+                    && !scope.exclusions.iter().any(|r| r.contains(ip))
+                {
+                    scope
+                        .exclusions
+                        .push(lessor_core::Range::new(ip, ip).expect("单地址范围总是有效"));
+                }
+                if scope.is_reserved_ip(ip) {
+                    problems.push(format!(
+                        "作用域 {} 的静态保留不能使用服务端监听地址 {}",
+                        scope.name, ip
+                    ));
+                }
+            }
+        }
+        problems.extend(scope.validate().iter().map(ToString::to_string));
+        problems.extend(scope.boot_problems());
         if let Some(error) =
             crate::config::scope_conflict(&scope, g.server.scopes.iter(), &listeners)
         {
@@ -1753,8 +1879,9 @@ impl AppState {
                             );
                         }
 
-                        // 越出新子网的静态保留已无效，随网段切换一并清理。
-                        next.reservations.retain(|r| in_new_subnet(r.ip));
+                        // 越出新子网或与新监听地址冲突的静态保留已无效，随网段切换一并清理。
+                        next.reservations
+                            .retain(|r| in_new_subnet(r.ip) && r.ip != new_ip);
 
                         // 若引导参数仍指向旧本机地址且本次未显式改 boot，自动改写到新本机地址。
                         if patch.boot.is_none()
@@ -1817,6 +1944,29 @@ impl AppState {
         }
         if let Some(policy) = patch.boot_policy {
             next.boot_policy = policy;
+        }
+
+        if !next.via_relay {
+            // 确保落在该直连作用域内的监听地址始终在排除列表中，防止持久化后下次启动 Config::load 失败
+            let matching_ips: Vec<Ipv4Addr> = listeners
+                .iter()
+                .filter(|l| next.contains(l.server_ip))
+                .map(|l| l.server_ip)
+                .collect();
+            for ip in matching_ips {
+                if next.pools.iter().any(|r| r.contains(ip))
+                    && !next.exclusions.iter().any(|r| r.contains(ip))
+                {
+                    next.exclusions
+                        .push(lessor_core::Range::new(ip, ip).expect("单地址范围总是有效"));
+                }
+                if next.is_reserved_ip(ip) {
+                    problems.push(format!(
+                        "作用域 {} 的静态保留不能使用服务端监听地址 {}",
+                        next.name, ip
+                    ));
+                }
+            }
         }
 
         problems.extend(next.validate().iter().map(ToString::to_string));
@@ -1895,7 +2045,7 @@ impl AppState {
         Ok(dropped)
     }
 
-    async fn ensure_reservation_ip_usable(
+    fn ensure_reservation_ip_usable(
         g: &Inner,
         id: ScopeId,
         client: &lessor_core::ClientId,
@@ -1943,7 +2093,7 @@ impl AppState {
     ) -> Result<(), ConfigChangeError> {
         r.boot = r.boot.filter(|b| !b.is_empty());
         let mut g = self.inner.write().await;
-        Self::ensure_reservation_ip_usable(&g, id, &r.client, r.ip).await?;
+        Self::ensure_reservation_ip_usable(&g, id, &r.client, r.ip)?;
         let mut next = g.config();
         let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
             return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
@@ -1974,17 +2124,31 @@ impl AppState {
         patch: ReservationPatch,
     ) -> Result<(), ConfigChangeError> {
         let mut g = self.inner.write().await;
+        let Some(existing_scope) = g.server.scope(id) else {
+            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
+        };
+        if !existing_scope
+            .reservations
+            .iter()
+            .any(|x| &x.client == client)
+        {
+            return Err(ConfigChangeError::NotFound("没有这条保留".into()));
+        }
         if let Some(new_ip) = patch.ip {
-            Self::ensure_reservation_ip_usable(&g, id, client, new_ip).await?;
+            Self::ensure_reservation_ip_usable(&g, id, client, new_ip)?;
         }
 
         let mut next = g.config();
-        let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
-            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
-        };
-        let Some(res) = scope.reservations.iter_mut().find(|x| &x.client == client) else {
-            return Err(ConfigChangeError::NotFound("没有这条保留".into()));
-        };
+        let scope = next
+            .scopes
+            .iter_mut()
+            .find(|s| s.id == id)
+            .expect("已确认作用域存在");
+        let res = scope
+            .reservations
+            .iter_mut()
+            .find(|x| &x.client == client)
+            .expect("已确认保留条目存在");
 
         if let Some(new_ip) = patch.ip {
             res.ip = new_ip;

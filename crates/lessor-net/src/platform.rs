@@ -55,15 +55,15 @@ fn run(iface: &str, program: &str, args: &[&str]) -> Result<String> {
             detail: format!("无法执行 {program}: {e}"),
         })?;
     if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        return Ok(decode_cmd_output(&out.stdout));
     }
 
     // netsh 之类的工具会把错误写到 stdout 而不是 stderr，两边都要看
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = decode_cmd_output(&out.stderr);
     let msg = if err.trim().is_empty() {
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        decode_cmd_output(&out.stdout)
     } else {
-        err.into_owned()
+        err
     };
     let msg = msg.trim();
 
@@ -78,8 +78,35 @@ fn run(iface: &str, program: &str, args: &[&str]) -> Result<String> {
     })
 }
 
+fn decode_cmd_output(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(decoded) = imp::decode_oem(bytes) {
+        return decoded;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn prefix_to_mask(prefix: u8) -> Ipv4Addr {
+    let bits = if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
+    };
+    Ipv4Addr::from(bits)
+}
+
 /// 把网卡设成静态地址。
 pub fn set_static(iface: &str, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+    if prefix == 0 || prefix > 32 {
+        return Err(NetError::Configure {
+            iface: iface.to_owned(),
+            detail: format!("子网前缀 /{prefix} 不合法（应为 1-32）"),
+        });
+    }
     imp::set_static(iface, addr, prefix)
 }
 
@@ -97,13 +124,43 @@ pub fn link_state(iface: &str, index: Option<u32>) -> LinkState {
 mod imp {
     use super::*;
 
-    fn prefix_to_mask(prefix: u8) -> Ipv4Addr {
-        let bits = if prefix >= 32 {
-            u32::MAX
-        } else {
-            u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
+    const CP_OEMCP: u32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+
+    /// 中文 Windows 上 `netsh` 等控制台工具输出为 OEM 代码页（如 GBK/CP936），
+    /// 直接按 UTF-8 解码会变成乱码从而导致权限错误关键词匹配失效。
+    pub fn decode_oem(bytes: &[u8]) -> Option<String> {
+        let len = i32::try_from(bytes.len()).ok()?;
+        if len == 0 {
+            return Some(String::new());
+        }
+        // SAFETY: 传入有效只读切片指针与精确字节长度查询所需 UTF-16 长度，随后写入同容量缓冲区。
+        let needed = unsafe {
+            MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0)
         };
-        Ipv4Addr::from(bits)
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = unsafe {
+            MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
+        };
+        if written <= 0 {
+            return None;
+        }
+        wide.truncate(written as usize);
+        Some(String::from_utf16_lossy(&wide))
     }
 
     pub fn set_static(iface: &str, addr: Ipv4Addr, prefix: u8) -> Result<()> {
@@ -218,8 +275,8 @@ mod imp {
     use super::*;
 
     pub fn set_static(iface: &str, addr: Ipv4Addr, prefix: u8) -> Result<()> {
-        // 先清掉已有地址，否则会叠加上去，之后 DHCP 应答的源地址就不确定了
-        let _ = run(iface, "ip", &["addr", "flush", "dev", iface]);
+        // 先清掉已有 IPv4 地址（仅 -4，避免误清 IPv6 链路本地地址），否则会叠加上去
+        let _ = run(iface, "ip", &["-4", "addr", "flush", "dev", iface]);
         run(
             iface,
             "ip",
@@ -230,7 +287,8 @@ mod imp {
     }
 
     pub fn restore_dhcp(iface: &str) -> Result<()> {
-        let _ = run(iface, "ip", &["addr", "flush", "dev", iface]);
+        // 清空 IPv4 失败（如无权限或网卡名错误）必须直接报错，不能静默返回成功
+        run(iface, "ip", &["-4", "addr", "flush", "dev", iface])?;
 
         // "还原成 DHCP" 取决于谁在管这块网卡，按可能性依次尝试。
         // 救援盘之类的环境可能什么都没有，那清掉地址就算完成。
@@ -271,15 +329,6 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
-
-    fn prefix_to_mask(prefix: u8) -> Ipv4Addr {
-        let bits = if prefix >= 32 {
-            u32::MAX
-        } else {
-            u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
-        };
-        Ipv4Addr::from(bits)
-    }
 
     pub fn set_static(iface: &str, addr: Ipv4Addr, prefix: u8) -> Result<()> {
         run(

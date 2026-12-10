@@ -144,29 +144,33 @@ pub struct Config {
     pub discovery: DiscoverySettings,
 }
 
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).context("无法创建临时文件")?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written
+        .context("无法写入临时文件")
+        .and_then(|()| fs::rename(&tmp, path).context("无法替换目标文件"));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 impl Config {
     pub fn save(&self, path: &Path) -> Result<()> {
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
         let text = serde_json::to_vec_pretty(self)?;
-        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp).context("无法创建配置临时文件")?;
-        let written = file.write_all(&text).and_then(|()| file.sync_all());
-        drop(file);
-        let result = written
-            .context("无法写入配置临时文件")
-            .and_then(|()| fs::rename(&tmp, path).context("无法替换配置文件"));
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
+        write_file_atomic(path, &text)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -263,6 +267,12 @@ impl Config {
             if let Some(error) = scope_conflict(scope, self.scopes[..i].iter(), &self.listeners) {
                 problems.push(error);
             }
+        }
+
+        if self.discovery.mode == DiscoveryMode::Periodic
+            && !(5 * 60..=24 * 60 * 60).contains(&self.discovery.interval_secs)
+        {
+            problems.push("周期扫描间隔必须在 5 分钟到 24 小时之间".into());
         }
 
         if !problems.is_empty() {
@@ -370,10 +380,7 @@ pub fn parse_option(s: &str) -> Result<(u8, Vec<u8>)> {
     if hex.len() % 2 != 0 {
         bail!("选项 {code} 的十六进制值长度必须是偶数：{hex}");
     }
-    let bytes = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-        .collect::<std::result::Result<Vec<u8>, _>>()
+    let bytes = crate::capture::from_hex(&hex)
         .with_context(|| format!("选项 {code} 的值不是合法十六进制：{hex}"))?;
     Ok((code, bytes))
 }
@@ -387,13 +394,21 @@ pub fn parse_reservation(s: &str) -> Result<Reservation> {
     let ip = parts
         .next()
         .with_context(|| format!("保留项缺少 IP：{s}"))?;
+    let hostname = parts
+        .next()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned);
+    if parts.next().is_some() {
+        bail!("保留项格式应为 MAC=IP[=主机名]，包含多余的 '='：{s}");
+    }
     Ok(Reservation {
         client: lessor_core::ClientId::Mac(mac.trim().parse()?),
         ip: ip
             .trim()
             .parse()
             .with_context(|| format!("IP {ip} 不合法"))?,
-        hostname: parts.next().map(|h| h.trim().to_owned()),
+        hostname,
         boot: None,
     })
 }
@@ -642,5 +657,18 @@ mod tests {
         });
         let err = c.check().unwrap_err().to_string();
         assert!(err.contains("监听地址"), "实际: {err}");
+    }
+
+    #[test]
+    fn parse_option_rejects_non_ascii_without_panicking_and_check_validates_discovery_interval() {
+        assert!(parse_option("43=中文").is_err());
+        assert!(parse_reservation("aa:bb:cc:dd:ee:ff=192.168.88.10=host=extra").is_err());
+        let empty_host = parse_reservation("aa:bb:cc:dd:ee:ff=192.168.88.10=").unwrap();
+        assert_eq!(empty_host.hostname, None);
+
+        let mut c = quick();
+        c.discovery.mode = DiscoveryMode::Periodic;
+        c.discovery.interval_secs = 10;
+        assert!(c.check().is_err());
     }
 }

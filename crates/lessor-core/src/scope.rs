@@ -229,7 +229,7 @@ impl BootConfig {
 fn validate_boot_urls(http_url: Option<&str>, ipxe_url: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     for (field, value) in [("httpUrl", http_url), ("ipxeUrl", ipxe_url)] {
-        if let Some(v) = value.filter(|v| !v.is_empty())
+        if let Some(v) = value
             && !looks_like_url(v)
         {
             out.push(format!(
@@ -251,6 +251,8 @@ pub enum ScopeError {
     BadPrefix(u8),
     #[error("{subnet} 不是 /{prefix} 的网络地址，主机位不为零")]
     NotANetworkAddress { subnet: Ipv4Addr, prefix: u8 },
+    #[error("地址区间 {0} 起始大于结束")]
+    InvertedRange(Range),
     #[error("地址池 {range} 超出子网 {subnet}/{prefix}")]
     PoolOutsideSubnet {
         range: Range,
@@ -273,6 +275,8 @@ pub enum ScopeError {
     },
     #[error("保留地址 {ip} 被 {count} 个客户端同时占用")]
     DuplicateReservation { ip: Ipv4Addr, count: usize },
+    #[error("客户端 {client} 重复配置了 {count} 条静态保留")]
+    DuplicateReservationClient { client: ClientId, count: usize },
     #[error("网关 {gw} 不在子网 {subnet}/{prefix} 内")]
     GatewayOutsideSubnet {
         gw: Ipv4Addr,
@@ -281,6 +285,8 @@ pub enum ScopeError {
     },
     #[error("租期必须大于 0")]
     ZeroLease,
+    #[error("OFFER 占位时长必须大于 0")]
+    ZeroOffer,
     #[error("OFFER 占位时长 {offer}s 不应超过租期 {lease}s")]
     OfferLongerThanLease { offer: u32, lease: u32 },
     #[error("作用域没有任何可分配地址")]
@@ -446,13 +452,11 @@ impl Scope {
         self.reservations.iter().any(|r| r.ip == ip)
     }
 
-    /// 该地址是否可被动态分配（在某个池内、且不在排除区间内）。
+    /// 该地址是否可被动态分配（在某个池内、不在排除区间内、且是合法主机地址）。
     pub fn is_poolable(&self, ip: Ipv4Addr) -> bool {
         self.pools.iter().any(|p| p.contains(ip))
             && !self.exclusions.iter().any(|e| e.contains(ip))
-            // 网络地址和广播地址永远不发
-            && ip != self.subnet
-            && ip != self.broadcast()
+            && self.is_valid_host(ip)
     }
 
     pub fn reservation_for(&self, client: &ClientId, mac: Option<MacAddr>) -> Option<&Reservation> {
@@ -497,15 +501,90 @@ impl Scope {
 
     /// 按顺序遍历所有可分配地址。
     pub fn poolable_addrs(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
-        self.pools
-            .iter()
-            .flat_map(Range::iter)
-            .filter(|ip| self.is_poolable(*ip))
+        self.pools.iter().flat_map(Range::iter).filter(|ip| {
+            !self.exclusions.iter().any(|e| e.contains(*ip)) && self.is_valid_host(*ip)
+        })
     }
 
-    /// 可动态分配的地址总数（已扣除排除区间、网络与广播地址）。
+    /// 可动态分配的地址总数（已扣除排除区间、网络与广播地址），按区间运算 O((P+E) log(P+E))。
     pub fn capacity(&self) -> u64 {
-        self.poolable_addrs().count() as u64
+        if self.prefix > 32 || self.pools.is_empty() {
+            return 0;
+        }
+        let net = u64::from(u32::from(self.subnet));
+        let bcast = u64::from(u32::from(self.broadcast()));
+        let (host_lo, host_hi) = if self.prefix >= 31 {
+            (net, bcast)
+        } else {
+            (net + 1, bcast.saturating_sub(1))
+        };
+        if host_lo > host_hi {
+            return 0;
+        }
+
+        let merge = |mut spans: Vec<(u64, u64)>| -> Vec<(u64, u64)> {
+            spans.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+            for (s, e) in spans {
+                if let Some((_, last_e)) = merged.last_mut()
+                    && s <= *last_e + 1
+                {
+                    *last_e = (*last_e).max(e);
+                } else {
+                    merged.push((s, e));
+                }
+            }
+            merged
+        };
+
+        let pools = merge(
+            self.pools
+                .iter()
+                .filter_map(|p| {
+                    let s = u64::from(u32::from(p.start)).max(host_lo);
+                    let e = u64::from(u32::from(p.end)).min(host_hi);
+                    (s <= e).then_some((s, e))
+                })
+                .collect(),
+        );
+        if pools.is_empty() {
+            return 0;
+        }
+        let excl = merge(
+            self.exclusions
+                .iter()
+                .filter_map(|x| {
+                    let s = u64::from(u32::from(x.start)).max(host_lo);
+                    let e = u64::from(u32::from(x.end)).min(host_hi);
+                    (s <= e).then_some((s, e))
+                })
+                .collect(),
+        );
+
+        let mut total = 0u64;
+        let mut ei = 0usize;
+        for (ps, pe) in pools {
+            let mut cur = ps;
+            while ei < excl.len() && excl[ei].1 < cur {
+                ei += 1;
+            }
+            let mut j = ei;
+            while j < excl.len() && excl[j].0 <= pe {
+                let (xs, xe) = excl[j];
+                if xs > cur {
+                    total += xs - cur;
+                }
+                cur = xe + 1;
+                if cur > pe {
+                    break;
+                }
+                j += 1;
+            }
+            if cur <= pe {
+                total += pe - cur + 1;
+            }
+        }
+        total
     }
 
     /// 检查配置是否自洽。返回所有发现的问题，而不是遇到第一个就停 ——
@@ -527,6 +606,10 @@ impl Scope {
         }
 
         for p in &self.pools {
+            if p.is_empty() {
+                errs.push(ScopeError::InvertedRange(*p));
+                continue;
+            }
             if !self.contains(p.start) || !self.contains(p.end) {
                 errs.push(ScopeError::PoolOutsideSubnet {
                     range: *p,
@@ -535,10 +618,18 @@ impl Scope {
                 });
             }
         }
+        for e in &self.exclusions {
+            if e.is_empty() {
+                errs.push(ScopeError::InvertedRange(*e));
+            }
+        }
 
         for (i, a) in self.pools.iter().enumerate() {
+            if a.is_empty() {
+                continue;
+            }
             for b in &self.pools[i + 1..] {
-                if a.overlaps(b) {
+                if !b.is_empty() && a.overlaps(b) {
                     errs.push(ScopeError::PoolsOverlap { a: *a, b: *b });
                 }
             }
@@ -560,16 +651,39 @@ impl Scope {
             }
         }
 
-        // 同一个地址被多个客户端保留 —— 一定是配置错误
-        let mut seen: Vec<(Ipv4Addr, usize)> = Vec::new();
+        // 同一个地址或同一个客户端被重复保留 —— 一定是配置错误
+        let mut seen_ips: std::collections::HashMap<Ipv4Addr, usize> =
+            std::collections::HashMap::with_capacity(self.reservations.len());
+        let mut ip_order: Vec<Ipv4Addr> = Vec::new();
+        let mut seen_clients: std::collections::HashMap<&ClientId, usize> =
+            std::collections::HashMap::with_capacity(self.reservations.len());
+        let mut client_order: Vec<&ClientId> = Vec::new();
         for r in &self.reservations {
-            match seen.iter_mut().find(|(ip, _)| *ip == r.ip) {
-                Some((_, n)) => *n += 1,
-                None => seen.push((r.ip, 1)),
+            let ip_count = seen_ips.entry(r.ip).or_insert_with(|| {
+                ip_order.push(r.ip);
+                0
+            });
+            *ip_count += 1;
+            let client_count = seen_clients.entry(&r.client).or_insert_with(|| {
+                client_order.push(&r.client);
+                0
+            });
+            *client_count += 1;
+        }
+        for ip in ip_order {
+            let count = seen_ips[&ip];
+            if count > 1 {
+                errs.push(ScopeError::DuplicateReservation { ip, count });
             }
         }
-        for (ip, count) in seen.into_iter().filter(|(_, n)| *n > 1) {
-            errs.push(ScopeError::DuplicateReservation { ip, count });
+        for client in client_order {
+            let count = seen_clients[client];
+            if count > 1 {
+                errs.push(ScopeError::DuplicateReservationClient {
+                    client: client.clone(),
+                    count,
+                });
+            }
         }
 
         if let Some(gw) = self.router
@@ -584,6 +698,8 @@ impl Scope {
 
         if self.lease_secs == 0 {
             errs.push(ScopeError::ZeroLease);
+        } else if self.offer_secs == 0 {
+            errs.push(ScopeError::ZeroOffer);
         } else if self.offer_secs > self.lease_secs {
             errs.push(ScopeError::OfferLongerThanLease {
                 offer: self.offer_secs,
@@ -894,5 +1010,52 @@ mod tests {
 
         s.lease_secs = 3600;
         assert!(s.boot_warnings().is_empty());
+    }
+
+    #[test]
+    fn capacity_uses_interval_math_for_large_subnets_and_validates_duplicates() {
+        let mut big = Scope::new(9, "big", ip(10, 0, 0, 0), 8);
+        big.pools
+            .push(Range::new(ip(10, 0, 0, 0), ip(10, 255, 255, 255)).unwrap());
+        big.exclusions
+            .push(Range::new(ip(10, 0, 0, 1), ip(10, 0, 0, 10)).unwrap());
+        big.exclusions
+            .push(Range::new(ip(10, 0, 0, 5), ip(10, 0, 0, 20)).unwrap());
+        // 2^24 - 2 (网络和广播) - 20 (合并后的排除区间)
+        assert_eq!(big.capacity(), (1u64 << 24) - 2 - 20);
+
+        let mut p31 = Scope::new(10, "p31", ip(10, 0, 0, 0), 31);
+        p31.pools
+            .push(Range::new(ip(10, 0, 0, 0), ip(10, 0, 0, 1)).unwrap());
+        assert_eq!(p31.capacity(), 2);
+        assert!(p31.is_poolable(ip(10, 0, 0, 0)));
+        assert!(p31.is_poolable(ip(10, 0, 0, 1)));
+
+        let mut dup = scope24();
+        dup.offer_secs = 0;
+        dup.reservations.push(Reservation {
+            client: ClientId::Mac(MacAddr([1; 6])),
+            ip: ip(192, 168, 88, 20),
+            hostname: None,
+            boot: None,
+        });
+        dup.reservations.push(Reservation {
+            client: ClientId::Mac(MacAddr([1; 6])),
+            ip: ip(192, 168, 88, 21),
+            hostname: None,
+            boot: None,
+        });
+        let errs = dup.validate();
+        assert!(errs.contains(&ScopeError::ZeroOffer));
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ScopeError::DuplicateReservationClient { count: 2, .. }))
+        );
+
+        let empty_url = BootConfig {
+            http_url: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(!empty_url.problems().is_empty());
     }
 }

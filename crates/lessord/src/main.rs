@@ -126,7 +126,7 @@ struct Cli {
     client_port: u16,
 
     /// 过期租约的回收间隔（秒）
-    #[arg(long, default_value_t = 30, value_name = "秒")]
+    #[arg(long, default_value_t = 30, value_name = "秒", value_parser = clap::value_parser!(u64).range(1..))]
     reap_secs: u64,
 
     /// 不带作用域启动，等着在界面上建。桌面端与"界面优先"的用法走这条 ——
@@ -468,17 +468,18 @@ async fn main() -> Result<()> {
                     "引导目录里没认出 ipxe.efi / undionly.kpxe / bootx64.efi / boot.ipxe —— \
                      文件服务照常起，但 DHCP 暂时不会下发引导目标"
                 );
+                None
             } else {
                 info!(files = ?p.found, "引导目录里找到这些文件");
+                let filled = boot::fill_defaults(&mut cfg.scopes, &p.boot);
+                info!(
+                    filled,
+                    tftp = %format!("{}:{}", b.tftp_bind, b.tftp_port),
+                    http = %advertise,
+                    "网络引导文件服务已配置；引导目标指向本机"
+                );
+                Some(p.boot)
             }
-            let filled = boot::fill_defaults(&mut cfg.scopes, &p.boot);
-            info!(
-                filled,
-                tftp = %format!("{}:{}", b.tftp_bind, b.tftp_port),
-                http = %advertise,
-                "网络引导文件服务已配置；引导目标指向本机"
-            );
-            Some(p.boot)
         }
     };
 
@@ -597,8 +598,8 @@ async fn main() -> Result<()> {
             tasks.spawn(dhcp::serve_forever(st, listener, ports));
         };
 
-    // 后面探测同段其他 DHCP 要用，先留一份地址
-    let listen_addrs: Vec<std::net::Ipv4Addr> = cfg.listeners.iter().map(|l| l.server_ip).collect();
+    // 后面探测同段其他 DHCP 要用，先留一份监听信息
+    let listen_probes: Vec<Listener> = cfg.listeners.clone();
 
     for listener in cfg.listeners {
         spawn_listener(&mut tasks, state.clone(), listener);
@@ -622,13 +623,14 @@ async fn main() -> Result<()> {
         tasks.spawn(async move { dhcp::reaper(st, reap_secs).await });
     }
 
-    {
+    if !observe {
         // 与 DHCP 数据路径隔离：定期刷新只是维护设备视图，绝不能影响发地址。
+        // --observe 模式必须零发包，不能跑周期 RMCP/ARP 扫描。
         let st = state.clone();
         tasks.spawn(async move { discovery_refresh::run(st).await });
     }
 
-    if !no_probe {
+    if !no_probe && !observe {
         // 后台持续探测地址占用。结果进缓存，分配路径只查缓存，
         // 所以不会拖慢握手。
         let st = state.clone();
@@ -637,18 +639,25 @@ async fn main() -> Result<()> {
             conflict::sweeper(st, occ, std::time::Duration::from_secs(60)).await;
         });
 
-        if !observe {
-            // 直连网口插拔换机时，自动刷新该作用域租约的在线状态。
-            let st = state.clone();
-            tasks.spawn(async move { link_watch::run(st).await });
-        }
+        // 直连网口插拔换机时，自动刷新该作用域租约的在线状态。
+        let st = state.clone();
+        tasks.spawn(async move { link_watch::run(st).await });
 
         // 启动时探一次同网段有没有别的 DHCP 服务器。
         // 这是安全红线：把 DHCP 插进已有 DHCP 的网段会让机器装到一半失联。
-        for bind in listen_addrs {
+        for listener in listen_probes {
             tokio::spawn(async move {
-                match conflict::detect_foreign_servers(bind, std::time::Duration::from_secs(3))
-                    .await
+                let bind = listener.server_ip;
+                #[cfg(target_os = "linux")]
+                let iface = listener.linux_iface().ok();
+                #[cfg(not(target_os = "linux"))]
+                let iface = listener.iface.clone();
+                match conflict::detect_foreign_servers(
+                    bind,
+                    iface.as_deref(),
+                    std::time::Duration::from_secs(3),
+                )
+                .await
                 {
                     Ok(found) if !found.is_empty() => warn!(
                         servers = ?found,
@@ -673,8 +682,17 @@ async fn main() -> Result<()> {
 
         if open {
             // 监听已经建好了，这时候开浏览器不会扑空。
-            // 打不开不是致命错误 —— 地址已经打在日志里，人工点进去就是了。
-            let url = format!("http://{http_addr}/");
+            // 绑 0.0.0.0 / :: 时浏览器打不开通配地址，改指本机回环地址。
+            let browser_addr = match http_addr {
+                std::net::SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                    std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port()))
+                }
+                std::net::SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                    std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port()))
+                }
+                other => other,
+            };
+            let url = format!("http://{browser_addr}/");
             if let Err(e) = open_browser(&url) {
                 warn!(%url, error = %e, "打不开浏览器，请手工访问上面的地址");
             }

@@ -14,7 +14,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{any, delete, get, patch, post};
-use lessor_core::{ClientId, Lease, LeaseState, ScopeId};
+use lessor_core::{Lease, LeaseState, ScopeId};
 use lessor_net::Ipv4Cidr;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
@@ -121,7 +121,10 @@ async fn readyz(State(state): State<AppState>) -> Response {
 /// 默认只听 127.0.0.1，要被 Prometheus 抓就得显式 `--http 0.0.0.0:8080`。
 async fn metrics(State(state): State<AppState>) -> Response {
     (
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         state.metrics().await,
     )
         .into_response()
@@ -151,11 +154,12 @@ async fn guard(
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    // 去掉端口后必须是 IP 字面量（IPv6 的 [::1] 也放行）
-    let hostname = host.rsplit_once(':').map_or(host, |(h, _)| h);
-    let hostname = hostname.trim_start_matches('[').trim_end_matches(']');
-    if !hostname.is_empty() && hostname.parse::<std::net::IpAddr>().is_err() {
+        .or_else(|| {
+            req.uri()
+                .authority()
+                .map(axum::http::uri::Authority::as_str)
+        });
+    if !host.is_some_and(is_ip_literal_host) {
         return (
             StatusCode::FORBIDDEN,
             Json(ApiError {
@@ -186,6 +190,30 @@ async fn guard(
 #[derive(Serialize)]
 struct ApiError {
     error: String,
+}
+
+/// 校验 HTTP Host / :authority 是否为合法的 IP 字面量（兼容无端口 IPv6 `[::1]`）。
+fn is_ip_literal_host(raw: &str) -> bool {
+    let host = raw.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok());
+    }
+    match host.split_once(':') {
+        Some((ip, port)) => ip.parse::<std::net::Ipv4Addr>().is_ok() && port.parse::<u16>().is_ok(),
+        None => host.parse::<std::net::Ipv4Addr>().is_ok(),
+    }
 }
 
 // ---------- 新建作用域 ----------
@@ -471,16 +499,16 @@ struct ReservationPatchReq {
 /// 解析界面传来的客户端标识。裸 MAC 是常态，option 61 形式留给
 /// systemd-networkd / OpenBMC 那类发 DUID 的客户端。
 fn parse_client(s: &str) -> Option<lessor_core::ClientId> {
-    if let Some(hex) = s.strip_prefix("opt61:").or_else(|| s.strip_prefix("id:")) {
-        let bytes: Option<Vec<u8>> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
-            .collect();
-        return bytes
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("opt61:")
+        .or_else(|| trimmed.strip_prefix("id:"))
+    {
+        return crate::capture::from_hex(hex.trim())
             .filter(|b| !b.is_empty())
             .map(lessor_core::ClientId::Opt61);
     }
-    s.parse().ok().map(lessor_core::ClientId::Mac)
+    trimmed.parse().ok().map(lessor_core::ClientId::Mac)
 }
 
 async fn post_reservation(
@@ -736,12 +764,8 @@ async fn get_relay_lease_candidates(
         .filter(|lease| lease.state == LeaseState::Bound && !lease.is_expired(current))
         .filter_map(|lease| {
             let scope = scopes.get(&lease.scope_id)?.clone();
-            // BMC Provisioner uses MAC as its durable inventory identity.  A rare
-            // opaque option-61 identifier is not safe to treat as a MAC, so leave
-            // it out rather than create an unmatchable candidate.
-            let ClientId::Mac(mac) = lease.client else {
-                return None;
-            };
+            // 既支持纯 MAC 租约，也支持 OpenBMC / systemd-networkd 等发 Option 61 DUID 但保留硬件 MAC 的租约
+            let mac = lease.hardware_mac()?;
             Some(RelayLeaseCandidate {
                 scope,
                 ip: lease.ip,
@@ -781,22 +805,31 @@ async fn patch_settings(
 async fn revoke_lease(
     State(st): State<AppState>,
     Path((scope_id, ip)): Path<(u32, Ipv4Addr)>,
-) -> StatusCode {
+) -> Response {
     if st.revoke(ScopeId(scope_id), ip).await {
-        StatusCode::NO_CONTENT
+        StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND
+        not_found("没有这条租约")
     }
 }
 
 // ---------- 网卡与发现 ----------
 
 async fn get_interfaces() -> Response {
-    match lessor_net::interfaces() {
-        Ok(list) => Json(list).into_response(),
+    match tokio::task::spawn_blocking(lessor_net::interfaces).await {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
+            Json(ApiError {
+                error: format!("网卡枚举任务失败：{e}"),
+            }),
         )
             .into_response(),
     }
@@ -824,13 +857,21 @@ fn default_wait_ms() -> u64 {
     1500
 }
 
-async fn post_discover(Json(req): Json<DiscoverRequest>) -> Response {
-    if req.prefix > 32 {
+async fn post_discover(
+    State(state): State<AppState>,
+    Json(req): Json<DiscoverRequest>,
+) -> Response {
+    if state.discovery_settings().await.mode == DiscoveryMode::Disabled {
         return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "前缀长度必须在 0-32 之间" })),
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: "设备发现已在设置中禁用".into(),
+            }),
         )
             .into_response();
+    }
+    if req.prefix > 32 {
+        return bad_request("前缀长度必须在 0-32 之间");
     }
     let mut opts = discovery::Options::new(Ipv4Cidr {
         addr: req.addr,
@@ -930,23 +971,22 @@ struct Data<T> {
     data: T,
 }
 
-async fn device_collection(
-    state: &AppState,
-    scope_id: ScopeId,
+fn build_scope_devices(
+    scope: lessor_core::Scope,
+    server_ip: Option<Ipv4Addr>,
+    discovery: crate::state::CachedDiscovery,
+    leases: Vec<Lease>,
     kind: Option<DeviceKind>,
-) -> Option<ScopeDevices> {
-    let scope = state
-        .scope_status()
-        .await
+    current: u64,
+) -> ScopeDevices {
+    let active_leases: HashMap<Ipv4Addr, Lease> = leases
         .into_iter()
-        .find(|scope| scope.id == scope_id)?;
-    let (discovery, leases) = state.discovered_devices(scope_id).await?;
-    let current = now();
+        .filter(|lease| lease.is_active(current))
+        .map(|lease| (lease.ip, lease))
+        .collect();
     let mut newest_by_identity: HashMap<String, (bool, u64, Ipv4Addr)> = HashMap::new();
     for cached in &discovery.devices {
-        let active_lease = leases
-            .iter()
-            .any(|lease| lease.ip == cached.device.ip && lease.is_active(current));
+        let active_lease = active_leases.contains_key(&cached.device.ip);
         let identity = cached
             .device
             .mac
@@ -979,10 +1019,7 @@ async fn device_collection(
         })
         .filter(|(_, device_kind)| kind.is_none_or(|wanted| wanted == *device_kind))
         .map(|(cached, device_kind)| {
-            let lease = leases
-                .iter()
-                .find(|lease| lease.ip == cached.device.ip && lease.is_active(current))
-                .cloned();
+            let lease = active_leases.get(&cached.device.ip).cloned();
             DeviceRecord {
                 ip: cached.device.ip,
                 mac: cached.device.mac,
@@ -1002,37 +1039,34 @@ async fn device_collection(
             }
         })
         .collect();
-    Some(ScopeDevices {
+    ScopeDevices {
         scope: ScopeReference {
             id: scope.id,
             name: scope.name,
             subnet: scope.subnet,
             prefix: scope.prefix,
-            server_ip: scope.server_ip,
+            server_ip,
         },
         scanned_at: discovery.scanned_at,
         devices,
-    })
+    }
 }
 
 /// 聚合作用域设备缓存。GET 永远不发包；没有缓存的作用域不会出现在结果中，
 /// 调用方可结合 /api/state 区分“尚未扫描”和“扫描为空”。
 async fn get_devices(State(state): State<AppState>, Query(query): Query<DevicesQuery>) -> Response {
-    let scope_ids: Vec<ScopeId> = match query.scope_id {
-        Some(id) => vec![id],
-        None => state
-            .scope_status()
-            .await
-            .into_iter()
-            .map(|scope| scope.id)
-            .collect(),
-    };
-    let mut collections = Vec::new();
-    for scope_id in scope_ids {
-        if let Some(devices) = device_collection(&state, scope_id, query.kind).await {
-            collections.push(devices);
-        }
-    }
+    let current = now();
+    let collections: Vec<ScopeDevices> = state
+        .discovery_snapshot(query.scope_id)
+        .await
+        .into_iter()
+        .filter_map(|(scope, server_ip, discovery, leases)| {
+            let discovery = discovery?;
+            Some(build_scope_devices(
+                scope, server_ip, discovery, leases, query.kind, current,
+            ))
+        })
+        .collect();
     Json(Data { data: collections }).into_response()
 }
 
@@ -1042,15 +1076,21 @@ async fn get_scope_devices(
     Query(query): Query<DevicesQuery>,
 ) -> Response {
     let scope_id = ScopeId(id);
-    match device_collection(&state, scope_id, query.kind).await {
-        Some(devices) => Json(Data { data: devices }).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: "这个作用域尚未执行设备发现".into(),
-            }),
-        )
-            .into_response(),
+    let current = now();
+    let Some((scope, server_ip, discovery, leases)) = state
+        .discovery_snapshot(Some(scope_id))
+        .await
+        .into_iter()
+        .next()
+    else {
+        return not_found(&format!("没有 {scope_id} 这个作用域"));
+    };
+    match discovery {
+        Some(discovery) => Json(Data {
+            data: build_scope_devices(scope, server_ip, discovery, leases, query.kind, current),
+        })
+        .into_response(),
+        None => not_found("这个作用域尚未执行设备发现"),
     }
 }
 
@@ -1097,16 +1137,20 @@ async fn post_scope_discover(
     let devices = discovery::scan(options).await;
     state.record_discovery(scope_id, devices).await;
 
-    match device_collection(&state, scope_id, None).await {
+    let current = now();
+    match state
+        .discovery_snapshot(Some(scope_id))
+        .await
+        .into_iter()
+        .next()
+        .and_then(|(scope, server_ip, discovery, leases)| {
+            Some(build_scope_devices(
+                scope, server_ip, discovery?, leases, None, current,
+            ))
+        }) {
         Some(devices) => Json(Data { data: devices }).into_response(),
         // 作用域可能在扫描期间被删除；不要把旧扫描结果泄露给已经不存在的作用域。
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: format!("作用域 {scope_id} 在发现期间已删除"),
-            }),
-        )
-            .into_response(),
+        None => not_found(&format!("作用域 {scope_id} 在发现期间已删除")),
     }
 }
 
@@ -1145,7 +1189,7 @@ async fn pump(mut socket: WebSocket, st: AppState) {
             },
             // 对端关闭或出错时结束这个连接
             incoming = socket.recv() => match incoming {
-                None | Some(Err(_)) => break,
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => break,
                 Some(Ok(_)) => {}
             },
         }
@@ -1440,8 +1484,22 @@ mod tests {
             )
             .await;
 
-        let result = device_collection(&state, scope, Some(DeviceKind::Bmc))
+        let current = now();
+        let result = state
+            .discovery_snapshot(Some(scope))
             .await
+            .into_iter()
+            .next()
+            .and_then(|(s, server_ip, discovery, leases)| {
+                Some(build_scope_devices(
+                    s,
+                    server_ip,
+                    discovery?,
+                    leases,
+                    Some(DeviceKind::Bmc),
+                    current,
+                ))
+            })
             .expect("已缓存的发现结果应可读取");
         assert_eq!(result.devices.len(), 1);
         assert_eq!(result.devices[0].ip, Ipv4Addr::new(192, 168, 1, 101));
@@ -1906,6 +1964,74 @@ mod tests {
         );
 
         auth_server.abort();
+        server.abort();
+    }
+
+    #[test]
+    fn guard_accepts_ipv6_without_port_and_rejects_empty_or_domain_host() {
+        assert!(is_ip_literal_host("127.0.0.1:8080"));
+        assert!(is_ip_literal_host("127.0.0.1"));
+        assert!(is_ip_literal_host("[::1]:8080"));
+        assert!(is_ip_literal_host("[::1]"));
+        assert!(!is_ip_literal_host(""));
+        assert!(!is_ip_literal_host("localhost:8080"));
+        assert!(!is_ip_literal_host("evil.example"));
+        assert!(!is_ip_literal_host("[::1]:abc"));
+    }
+
+    #[tokio::test]
+    async fn discover_respects_disabled_mode_and_revoke_returns_json_404() {
+        let mut cfg = crate::config::Config {
+            listeners: Vec::new(),
+            scopes: Vec::new(),
+            discovery: DiscoverySettings {
+                mode: DiscoveryMode::Disabled,
+                interval_secs: 600,
+            },
+        };
+        let mut scope = lessor_core::Scope::new(1, "s1", Ipv4Addr::new(10, 20, 0, 0), 24);
+        scope.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 20, 0, 10), Ipv4Addr::new(10, 20, 0, 20))
+                .unwrap(),
+        );
+        cfg.scopes.push(scope);
+        let state = AppState::new(cfg);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        let (code, headers, _) = http_call(
+            addr,
+            "POST",
+            "/api/discover",
+            Some(r#"{"addr":"10.20.0.1","prefix":24}"#),
+        )
+        .await;
+        assert_eq!(code, 409);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json; charset=utf-8")
+        );
+
+        let (code, headers, body) =
+            http_call(addr, "DELETE", "/api/leases/1/10.20.0.99", None).await;
+        assert_eq!(code, 404);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json; charset=utf-8")
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"].is_string());
+
+        let (code, headers, _) = http_call(addr, "GET", "/metrics", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+
         server.abort();
     }
 }

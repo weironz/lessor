@@ -85,12 +85,40 @@ pub fn install(args: &[String]) -> Result<()> {
     let args = absolutize_paths(args);
     #[cfg(target_os = "linux")]
     check_writable_paths(&args, STATE_DIR)?;
-    install_on(&exe, &args.join(" "))?;
+    let quoted_args = join_quoted_args(&args);
+    install_on(&exe, &quoted_args)?;
     // 确认它真的活着**之后**才报成功。顺序反了的话，屏幕上会先出现
     // "已注册并启动"再跟一条报错 —— 人只会记住前一句。
     verify_running()?;
     print_success();
     Ok(())
+}
+
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn join_quoted_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// 接路径的那几个参数，注册前一律转成绝对路径。
@@ -101,7 +129,7 @@ pub fn install(args: &[String]) -> Result<()> {
 /// 实测过。而现场几乎一定会这么写，因为注册前刚在那个目录里试过一遍。
 fn absolutize_paths(args: &[String]) -> Vec<String> {
     /// 值是路径的参数。`--replay` 不在其中：它是一次性动作，不会进服务。
-    const PATH_FLAGS: &[&str] = &["-c", "--config", "--lease-db", "--capture"];
+    const PATH_FLAGS: &[&str] = &["-c", "--config", "--lease-db", "--capture", "--boot-dir"];
 
     let abs =
         |v: &str| std::path::absolute(v).map_or_else(|_| v.to_owned(), |p| p.display().to_string());

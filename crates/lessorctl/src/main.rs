@@ -135,15 +135,30 @@ impl ApiClient {
     }
 
     async fn discover(&self, scope: u32, scan_wait_ms: u64) -> Result<()> {
+        let req_timeout = Duration::from_millis(
+            scan_wait_ms
+                .clamp(200, 10_000)
+                .saturating_mul(2)
+                .saturating_add(10_000),
+        )
+        .max(Duration::from_secs(15));
         let response = self
             .request(
                 reqwest::Method::POST,
                 &format!("/api/v1/scopes/{scope}/discover"),
             )
+            .timeout(req_timeout)
             .json(&json!({ "sweep": true, "waitMs": scan_wait_ms }))
             .send()
             .await
-            .context("无法连接 lessord；请确认服务正在运行且 --endpoint 正确")?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    anyhow::anyhow!("等待 lessord 发现扫描超时（>{}s）", req_timeout.as_secs())
+                } else {
+                    anyhow::Error::new(e)
+                        .context("无法连接 lessord；请确认服务正在运行且 --endpoint 正确")
+                }
+            })?;
         let _ = self.response_json(response).await?;
         Ok(())
     }
@@ -195,23 +210,27 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             loop {
                 api.discover(scope, scan_wait_ms).await?;
                 let devices = api.devices(scope, Some(kind)).await?;
-                if let Some(device) = devices
-                    .pointer("/data/devices")
-                    .and_then(Value::as_array)
-                    .and_then(|devices| devices.first())
-                {
+                if let Some(device) = pick_current_device(&devices) {
                     print_json(device)?;
                     return Ok(ExitCode::SUCCESS);
                 }
 
-                if started.elapsed() >= timeout {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                let sleep_for = Duration::from_millis(interval_ms);
+                if remaining.is_zero() || remaining <= sleep_for {
                     return Ok(ExitCode::from(EXIT_NOT_FOUND));
                 }
-                let remaining = timeout.saturating_sub(started.elapsed());
-                tokio::time::sleep(Duration::from_millis(interval_ms).min(remaining)).await;
+                tokio::time::sleep(sleep_for).await;
             }
         }
     }
+}
+
+fn pick_current_device(devices: &Value) -> Option<&Value> {
+    let list = devices.pointer("/data/devices").and_then(Value::as_array)?;
+    list.iter()
+        .find(|d| d.get("currentAddress").and_then(Value::as_bool) == Some(true))
+        .or_else(|| list.iter().find(|d| d.get("currentAddress").is_none()))
 }
 
 #[tokio::main]
@@ -234,5 +253,23 @@ mod tests {
     fn device_kind_matches_the_v1_query_value() {
         assert_eq!(DeviceKind::Bmc.as_api(), "bmc");
         assert_eq!(DeviceKind::Device.as_api(), "device");
+    }
+
+    #[test]
+    fn pick_current_device_prefers_current_address_over_historical_first_entry() {
+        let payload = json!({
+            "data": {
+                "devices": [
+                    { "ip": "10.0.0.10", "currentAddress": false },
+                    { "ip": "10.0.0.20", "currentAddress": true }
+                ]
+            }
+        });
+        assert_eq!(
+            pick_current_device(&payload)
+                .and_then(|d| d.get("ip"))
+                .and_then(Value::as_str),
+            Some("10.0.0.20")
+        );
     }
 }

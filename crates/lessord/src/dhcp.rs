@@ -28,15 +28,6 @@ pub struct Ports {
     pub client: u16,
 }
 
-impl Default for Ports {
-    fn default() -> Self {
-        Self {
-            server: 67,
-            client: 68,
-        }
-    }
-}
-
 /// 这个监听器的收包能不能只看见目标网卡上的流量。
 ///
 /// 直接关系到安全：做不到隔离时，服务进程会应答**本机所有网卡**上的
@@ -124,18 +115,6 @@ fn bind_failure_hint(port: u16) -> &'static str {
     }
 }
 
-/// 报文的十六进制串，用于和抓包逐字节对照。
-///
-/// 客户端不认应答的时候，"解码后长什么样"和"线上到底是什么字节"是两回事 ——
-/// 编码环节出问题只有后者看得出来。
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
 /// 这个收包错误能不能忽略着接着跑。
 ///
 /// `ConnectionReset` 是 Windows 特有的坑：给某个地址发过包之后，如果对方
@@ -167,6 +146,12 @@ fn resolve_listener(listener: &Listener) -> Result<Listener> {
     }
 }
 
+async fn resolve_listener_async(listener: Listener) -> Result<Listener> {
+    tokio::task::spawn_blocking(move || resolve_listener(&listener))
+        .await
+        .map_err(|e| anyhow::anyhow!("解析监听器任务中止: {e}"))?
+}
+
 /// 隔多久看一眼地址还在不在。
 ///
 /// 拔网卡到停止应答之间的窗口就是这个值。给到 3 秒：再密没意义
@@ -193,22 +178,30 @@ pub async fn serve_forever(state: AppState, listener: Listener, ports: Ports) {
     let mut backoff = Duration::from_secs(1);
 
     loop {
-        let ran = match resolve_listener(&listener) {
+        if !state.has_listener(addr).await {
+            info!(server_ip = %addr, "监听器已从配置移除，停止监听");
+            return;
+        }
+        let ran = match resolve_listener_async(listener.clone()).await {
             Ok(bound) => tokio::select! {
                 r = serve(state.clone(), bound.clone(), ports) => Some(r),
-                _ = wait_until_binding_changes(&listener, &bound) => None,
+                _ = wait_until_binding_changes(&state, &listener, &bound) => None,
             },
             Err(error) => Some(Err(error)),
         };
 
         match ran {
-            // 地址没了，回到循环开头去等
+            // 地址没了或配置已移除，回到循环开头判断
             None => {
                 backoff = Duration::from_secs(1);
                 continue;
             }
             Some(Ok(())) => return,
             Some(Err(e)) => {
+                if !state.has_listener(addr).await {
+                    info!(server_ip = %addr, "监听器已从配置移除，停止重试");
+                    return;
+                }
                 warn!(
                     server_ip = %addr, error = %e,
                     retry_in_secs = backoff.as_secs(),
@@ -221,11 +214,17 @@ pub async fn serve_forever(state: AppState, listener: Listener, ports: Ports) {
     }
 }
 
-/// 地址消失、移到另一网卡或变得不再唯一时，丢弃原 socket，重新解析。
-async fn wait_until_binding_changes(configured: &Listener, bound: &Listener) {
+/// 地址消失、移到另一网卡、变得不再唯一或监听器已被移除时，丢弃原 socket。
+async fn wait_until_binding_changes(state: &AppState, configured: &Listener, bound: &Listener) {
     loop {
         tokio::time::sleep(ADDR_POLL).await;
-        if !resolve_listener(configured).is_ok_and(|current| current.iface == bound.iface) {
+        if !state.has_listener(configured.server_ip).await {
+            return;
+        }
+        if !resolve_listener_async(configured.clone())
+            .await
+            .is_ok_and(|current| current.iface == bound.iface)
+        {
             return;
         }
     }
@@ -244,6 +243,7 @@ pub async fn serve(state: AppState, listener: Listener, ports: Ports) -> Result<
         "开始监听"
     );
 
+    let server_ip_str = listener.server_ip.to_string();
     let mut buf = vec![0u8; BUF];
     loop {
         let (n, from) = match sock.recv_from(&mut buf).await {
@@ -263,19 +263,19 @@ pub async fn serve(state: AppState, listener: Listener, ports: Ports) -> Result<
         // 捕获在解码之前。解不出来的包恰恰最值钱 —— 真机 BMC 的怪癖
         // 就藏在那里，而它们连结构都没有，等解码完再抓就永远抓不到。
         if let Some(cap) = state.capture() {
-            cap.record(
-                crate::state::now(),
-                from,
-                &listener.server_ip.to_string(),
-                &buf[..n],
-            );
+            cap.record(crate::state::now(), from, &server_ip_str, &buf[..n]);
         }
 
         let req = match Message::decode(&mut Decoder::new(&buf[..n])) {
             Ok(m) => m,
             Err(e) => {
                 // 收到认不出来的报文是值得知道的事，不该只在 debug 里
-                warn!(%from, error = %e, wire = %hex(&buf[..n]), "丢弃无法解析的报文");
+                warn!(
+                    %from,
+                    error = %e,
+                    wire = %crate::capture::to_hex(&buf[..n]),
+                    "丢弃无法解析的报文"
+                );
                 continue;
             }
         };
@@ -292,8 +292,12 @@ pub async fn serve(state: AppState, listener: Listener, ports: Ports) -> Result<
         // 客户端不认应答时，光看"已应答"那一行没用 —— 得逐字段对。
         // 原始字节和解码后的结构都要：解码后的是"我们理解成了什么"，
         // 原始字节才是"线上到底是什么"，两者对不上正是怪癖所在。
-        // 放在 trace 级：RUST_LOG=lessord::dhcp=trace 打开。
-        trace!(?req, wire = %hex(&buf[..n]), "收到（解码后 + 原始字节）");
+        // 放在 trace 级：LESSOR_LOG=lessord::dhcp=trace 打开。
+        trace!(
+            ?req,
+            wire = %crate::capture::to_hex(&buf[..n]),
+            "收到（解码后 + 原始字节）"
+        );
 
         let outcome = state.handle_packet(&req, listener.server_ip).await;
 
@@ -345,7 +349,7 @@ pub async fn serve(state: AppState, listener: Listener, ports: Ports) -> Result<
             continue;
         }
 
-        trace!(msg = ?reply.msg, wire = %hex(&out), "发出（解码后 + 原始字节）");
+        trace!(msg = ?reply.msg, wire = %crate::capture::to_hex(&out), "发出（解码后 + 原始字节）");
 
         let target = match reply.dest {
             // 中继要发回它的服务端口

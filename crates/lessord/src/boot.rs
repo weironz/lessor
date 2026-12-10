@@ -74,11 +74,12 @@ pub fn plan(root: &Path, advertise: SocketAddr, next_server: Ipv4Addr) -> BootPl
         None
     };
 
+    let has_any = !found.is_empty();
     BootPlan {
         boot: lessor_core::BootConfig {
-            server_name: Some(next_server.to_string()),
+            server_name: has_any.then(|| next_server.to_string()),
             filename: filename.map(str::to_owned),
-            next_server: Some(next_server),
+            next_server: has_any.then_some(next_server),
             http_url: has(SHIM).then(|| url(SHIM)),
             ipxe_url: has(IPXE_SCRIPT).then(|| url(IPXE_SCRIPT)),
         },
@@ -116,6 +117,7 @@ struct HttpState {
 
 /// 只有静态文件，没有 /api、没有写操作、没有守卫。
 pub fn http_router(root: Arc<PathBuf>) -> Router {
+    let root = Arc::new(canonical_root(&root));
     Router::new()
         .fallback(serve_file)
         .with_state(HttpState { root })
@@ -138,10 +140,13 @@ fn safe_relative(path: &str) -> Option<PathBuf> {
 }
 
 /// 解析到真实路径，并保证它仍在根目录之下 —— 光挡住 `..` 挡不住符号链接。
-async fn resolve(root: &Path, rel: PathBuf) -> Option<PathBuf> {
-    let root_canon = tokio::fs::canonicalize(root).await.ok()?;
-    let file_canon = tokio::fs::canonicalize(root.join(rel)).await.ok()?;
-    file_canon.starts_with(&root_canon).then_some(file_canon)
+async fn resolve(root_canon: &Path, rel: PathBuf) -> Option<PathBuf> {
+    let file_canon = tokio::fs::canonicalize(root_canon.join(rel)).await.ok()?;
+    file_canon.starts_with(root_canon).then_some(file_canon)
+}
+
+fn canonical_root(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
 fn mime_for(path: &Path) -> &'static str {
@@ -165,7 +170,7 @@ async fn serve_file(State(st): State<HttpState>, uri: Uri) -> Response {
     let Some(path) = resolve(&st.root, rel).await else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    if !path.is_file() {
+    if !tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     let Ok(bytes) = tokio::fs::read(&path).await else {
@@ -196,7 +201,6 @@ const OACK: u16 = 6;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadRequest {
     pub filename: String,
-    pub mode: String,
     /// 协商后的实际块大小（默认 512）
     pub blksize: usize,
     /// 客户端有没有请求 blksize。即便它请求的正好是 512，也得回 OACK 确认
@@ -256,7 +260,6 @@ pub fn parse_rrq(pkt: &[u8]) -> Result<ReadRequest, String> {
     }
     Ok(ReadRequest {
         filename,
-        mode,
         blksize,
         blksize_requested,
         tsize,
@@ -330,20 +333,49 @@ fn ack_block(pkt: &[u8]) -> Option<u16> {
         .then(|| u16::from_be_bytes([pkt[2], pkt[3]]))
 }
 
+fn is_error_pkt(pkt: &[u8]) -> bool {
+    pkt.len() >= 4 && u16::from_be_bytes([pkt[0], pkt[1]]) == ERROR
+}
+
+fn is_transient_udp(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
 /// 发一个包、等对应块号的 ACK。超时重传三次 —— 现场网线上丢包是常态。
+///
+/// 遵循 RFC 1123 §4.2.3.1：忽略重复/乱序 ACK 与无关来源包，不因重复 ACK
+/// 立即重传（避免 Sorcerer's Apprentice）；收到对端 ERROR 时立刻中止。
 async fn send_await_ack(sock: &UdpSocket, pkt: &[u8], expect: u16, peer: SocketAddr) -> bool {
+    let mut buf = [0u8; 512];
     for _ in 0..3 {
         if sock.send_to(pkt, peer).await.is_err() {
             return false;
         }
-        let mut buf = [0u8; 512];
-        match tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, from))) if from == peer && ack_block(&buf[..n]) == Some(expect) => {
-                return true;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
             }
-            // 重复 / 乱序的 ACK：再发一次当前块，让客户端自己对齐
-            Ok(Ok(_)) | Err(_) => {}
-            Ok(Err(_)) => return false,
+            match tokio::time::timeout(left, sock.recv_from(&mut buf)).await {
+                Err(_) => break,
+                Ok(Ok((n, from))) if from == peer => {
+                    if ack_block(&buf[..n]) == Some(expect) {
+                        return true;
+                    }
+                    if is_error_pkt(&buf[..n]) {
+                        return false;
+                    }
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) if is_transient_udp(&e) => {}
+                Ok(Err(_)) => return false,
+            }
         }
     }
     false
@@ -376,15 +408,15 @@ async fn transfer(root: Arc<PathBuf>, bind: Ipv4Addr, req: ReadRequest, peer: So
         return;
     }
 
-    // 空文件也要发一个空 DATA，否则客户端会一直等
-    let blocks = data.len().div_ceil(req.blksize).max(1);
+    // RFC 1350：文件大小恰好为 blksize 整数倍（含 0 字节文件）时，必须再发一个 0 字节 DATA 结束包
+    let blocks = data.len() / req.blksize + 1;
     for i in 0..blocks {
         let start = i * req.blksize;
         let end = (start + req.blksize).min(data.len());
         // 块号是 16 位，超过 32 MB 的文件会回绕 —— 内核/initrd 常有这么大
         let block = ((i + 1) % 65536) as u16;
         if !send_await_ack(&sock, &data_pkt(block, &data[start..end]), block, peer).await {
-            warn!(file = %req.filename, block, "TFTP 传输中断（ACK 超时）");
+            warn!(file = %req.filename, block, "TFTP 传输中断（ACK 超时或对端中止）");
             return;
         }
     }
@@ -392,6 +424,7 @@ async fn transfer(root: Arc<PathBuf>, bind: Ipv4Addr, req: ReadRequest, peer: So
 }
 
 pub async fn serve_tftp(bind: Ipv4Addr, port: u16, root: Arc<PathBuf>) -> Result<()> {
+    let root = Arc::new(canonical_root(&root));
     let sock = UdpSocket::bind((bind, port)).await.with_context(|| {
         format!(
             "TFTP 监听 {bind}:{port} 失败 —— Linux 上 69 是特权端口，\
@@ -402,7 +435,11 @@ pub async fn serve_tftp(bind: Ipv4Addr, port: u16, root: Arc<PathBuf>) -> Result
 
     let mut buf = vec![0u8; 2048];
     loop {
-        let (n, peer) = sock.recv_from(&mut buf).await.context("TFTP 收包失败")?;
+        let (n, peer) = match sock.recv_from(&mut buf).await {
+            Ok(v) => v,
+            Err(e) if is_transient_udp(&e) => continue,
+            Err(e) => return Err(anyhow::Error::new(e).context("TFTP 收包失败")),
+        };
         let pkt = buf[..n].to_vec();
         match parse_rrq(&pkt) {
             Ok(req) => {
@@ -617,12 +654,11 @@ mod tests {
         let peer = client.local_addr().unwrap();
         let req = ReadRequest {
             filename: "boot.ipxe".into(),
-            mode: "octet".into(),
             blksize: 8,
             blksize_requested: true,
             tsize: true,
         };
-        let root = Arc::new(dir.clone());
+        let root = Arc::new(canonical_root(&dir));
         let handle = tokio::spawn(async move {
             transfer(root, Ipv4Addr::LOCALHOST, req, peer).await;
         });
@@ -655,6 +691,56 @@ mod tests {
                 break;
             }
         }
+        assert_eq!(got, payload);
+        handle.await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tftp_exact_block_multiple_sends_zero_byte_terminator() {
+        let dir = std::env::temp_dir().join(format!("lessor-tftp-exact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload: Vec<u8> = (0..16u8).collect(); // 恰好 2 * 8 字节
+        std::fs::write(dir.join("exact.efi"), &payload).unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = client.local_addr().unwrap();
+        let req = ReadRequest {
+            filename: "exact.efi".into(),
+            blksize: 8,
+            blksize_requested: false,
+            tsize: false,
+        };
+        let root = Arc::new(canonical_root(&dir));
+        let handle = tokio::spawn(async move {
+            transfer(root, Ipv4Addr::LOCALHOST, req, peer).await;
+        });
+
+        let mut buf = [0u8; 512];
+        let mut got = Vec::new();
+        let mut packets = 0usize;
+        loop {
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+                    .await
+                    .expect("等待 0 字节结束包超时")
+                    .expect("收包失败");
+            assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), DATA);
+            let block = u16::from_be_bytes([buf[2], buf[3]]);
+            let chunk = &buf[4..n];
+            packets += 1;
+            got.extend_from_slice(chunk);
+            client.send_to(&ack_pkt(block), from).await.unwrap();
+            if chunk.len() < 8 {
+                assert!(
+                    chunk.is_empty(),
+                    "整块对齐的文件最后一个 DATA 必须为 0 字节"
+                );
+                break;
+            }
+        }
+        assert_eq!(packets, 3);
         assert_eq!(got, payload);
         handle.await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

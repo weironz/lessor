@@ -56,19 +56,58 @@ pub struct ParseMacError(pub String);
 impl FromStr for MacAddr {
     type Err = ParseMacError;
 
-    /// 宽容地接受 `aa:bb:cc:dd:ee:ff`、`aa-bb-cc-dd-ee-ff`、`aabb.ccdd.eeff`
-    /// 和裸十六进制 —— 各家 BMC 和交换机的输出格式不统一。
+    /// 严格接受四种常见格式：`aa:bb:cc:dd:ee:ff`、`aa-bb-cc-dd-ee-ff`、
+    /// `aabb.ccdd.eeff` 与 12 位裸十六进制，拒绝混入其他字符（如 IPv4 地址）。
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let hex: Vec<char> = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-        if hex.len() != 12 {
+        let trimmed = s.trim();
+        let bytes = trimmed.as_bytes();
+        let mut hex = [0u8; 12];
+        let ok = match bytes.len() {
+            12 => {
+                hex.copy_from_slice(bytes);
+                true
+            }
+            17 if bytes[2] == b':' || bytes[2] == b'-' => {
+                let sep = bytes[2];
+                let mut valid = true;
+                for i in 0..6 {
+                    if i > 0 && bytes[i * 3 - 1] != sep {
+                        valid = false;
+                        break;
+                    }
+                    hex[i * 2] = bytes[i * 3];
+                    hex[i * 2 + 1] = bytes[i * 3 + 1];
+                }
+                valid
+            }
+            14 if bytes[4] == b'.' && bytes[9] == b'.' => {
+                hex[0..4].copy_from_slice(&bytes[0..4]);
+                hex[4..8].copy_from_slice(&bytes[5..9]);
+                hex[8..12].copy_from_slice(&bytes[10..14]);
+                true
+            }
+            _ => false,
+        };
+        if !ok {
             return Err(ParseMacError(s.to_owned()));
         }
         let mut out = [0u8; 6];
         for (i, byte) in out.iter_mut().enumerate() {
-            let pair: String = hex[i * 2..i * 2 + 2].iter().collect();
-            *byte = u8::from_str_radix(&pair, 16).map_err(|_| ParseMacError(s.to_owned()))?;
+            let (Some(hi), Some(lo)) = (hex_nibble(hex[i * 2]), hex_nibble(hex[i * 2 + 1])) else {
+                return Err(ParseMacError(s.to_owned()));
+            };
+            *byte = (hi << 4) | lo;
         }
         Ok(Self(out))
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -136,33 +175,63 @@ impl fmt::Display for ClientId {
 }
 
 mod hex_bytes {
+    use std::fmt::Write as _;
+
     use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::hex_nibble;
 
     pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
         let mut out = String::with_capacity(bytes.len() * 2);
         for b in bytes {
-            out.push_str(&format!("{b:02x}"));
+            let _ = write!(out, "{b:02x}");
         }
         s.serialize_str(&out)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let s = String::deserialize(d)?;
-        if s.len() % 2 != 0 {
-            return Err(serde::de::Error::custom("十六进制串长度必须是偶数"));
+        if s.is_empty() {
+            return Err(serde::de::Error::custom("十六进制串不能为空"));
         }
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(serde::de::Error::custom))
-            .collect()
+        if !s.is_ascii() || s.len() % 2 != 0 {
+            return Err(serde::de::Error::custom(
+                "十六进制串必须是偶数位 ASCII 十六进制字符",
+            ));
+        }
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
+                return Err(serde::de::Error::custom("包含非法十六进制字符"));
+            };
+            out.push((hi << 4) | lo);
+        }
+        Ok(out)
     }
+}
+
+#[derive(Deserialize)]
+struct RawRange {
+    start: Ipv4Addr,
+    end: Ipv4Addr,
 }
 
 /// 闭区间的 IPv4 地址范围。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(try_from = "RawRange")]
 pub struct Range {
     pub start: Ipv4Addr,
     pub end: Ipv4Addr,
+}
+
+impl TryFrom<RawRange> for Range {
+    type Error = String;
+
+    fn try_from(raw: RawRange) -> Result<Self, Self::Error> {
+        Self::new(raw.start, raw.end)
+            .ok_or_else(|| format!("地址区间起始 {} 大于结束 {}", raw.start, raw.end))
+    }
 }
 
 impl Range {
@@ -177,11 +246,13 @@ impl Range {
     }
 
     pub fn len(&self) -> u64 {
-        u64::from(u32::from(self.end) - u32::from(self.start)) + 1
+        u32::from(self.end)
+            .checked_sub(u32::from(self.start))
+            .map_or(0, |d| u64::from(d) + 1)
     }
 
     pub fn is_empty(&self) -> bool {
-        false // 闭区间至少含一个地址
+        self.len() == 0
     }
 
     /// 两个区间是否相交。
@@ -333,5 +404,27 @@ mod tests {
         let apart = Range::new(Ipv4Addr::new(10, 0, 0, 11), Ipv4Addr::new(10, 0, 0, 20)).unwrap();
         assert!(a.overlaps(&touching), "共用一个端点也算相交");
         assert!(!a.overlaps(&apart));
+    }
+
+    #[test]
+    fn mac_rejects_ipv4_and_mixed_garbage() {
+        assert!("192.168.100.123".parse::<MacAddr>().is_err());
+        assert!("zz:aa:bb:cc:dd:ee:ff".parse::<MacAddr>().is_err());
+        assert!("aa:bb-cc:dd:ee:ff".parse::<MacAddr>().is_err());
+        assert!("aa:bb:cc:dd:ee:gg".parse::<MacAddr>().is_err());
+        assert_eq!(
+            "  aabb.ccdd.eeff  ".parse::<MacAddr>().unwrap(),
+            MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
+        );
+    }
+
+    #[test]
+    fn opt61_hex_deserialize_rejects_non_ascii_and_empty_without_panicking() {
+        assert!(serde_json::from_str::<ClientId>(r#"{"kind":"opt61","value":"中文"}"#).is_err());
+        assert!(serde_json::from_str::<ClientId>(r#"{"kind":"opt61","value":""}"#).is_err());
+        assert!(serde_json::from_str::<ClientId>(r#"{"kind":"opt61","value":"+a"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Range>(r#"{"start":"10.0.0.20","end":"10.0.0.10"}"#).is_err()
+        );
     }
 }

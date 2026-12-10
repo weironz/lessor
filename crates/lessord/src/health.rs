@@ -10,7 +10,7 @@
 //! （出站规则、第三方安全软件、交换机端口隔离都会导致同样的现象）。
 //! 与其给一个可能错的结论，不如给一份对的排查顺序。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -21,17 +21,23 @@ use tracing::{info, warn};
 use crate::state::{AppState, Counters};
 
 /// Each guard lives exactly as long as a successfully bound receive loop.
+/// Refcounted so an overlapping rebind cannot prematurely clear a live IP.
 #[derive(Default)]
-pub struct BoundListeners(Mutex<HashSet<Ipv4Addr>>);
+pub struct BoundListeners(Mutex<HashMap<Ipv4Addr, usize>>);
 
 impl BoundListeners {
     pub fn track(&self, ip: Ipv4Addr) -> BoundListener<'_> {
-        self.0.lock().expect("listener registry").insert(ip);
+        *self
+            .0
+            .lock()
+            .expect("listener registry")
+            .entry(ip)
+            .or_insert(0) += 1;
         BoundListener { registry: self, ip }
     }
 
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        self.0.lock().expect("listener registry").contains(&ip)
+        self.0.lock().expect("listener registry").contains_key(&ip)
     }
 }
 
@@ -42,11 +48,14 @@ pub struct BoundListener<'a> {
 
 impl Drop for BoundListener<'_> {
     fn drop(&mut self) {
-        self.registry
-            .0
-            .lock()
-            .expect("listener registry")
-            .remove(&self.ip);
+        let mut map = self.registry.0.lock().expect("listener registry");
+        if let Some(count) = map.get_mut(&self.ip) {
+            if *count <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 }
 

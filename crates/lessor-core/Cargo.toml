@@ -15,8 +15,6 @@ description = "DHCPv4 服务端核心逻辑：地址池、租约状态机、报�
 dhcproto.workspace = true
 serde = { workspace = true }
 thiserror.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
-dhcproto.workspace = true
 serde_json.workspace = true

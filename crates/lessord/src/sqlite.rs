@@ -8,8 +8,8 @@
 
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -25,10 +25,11 @@ mod lease_contracts;
 /// `rusqlite::Connection` 内部用 `RefCell`，不是 `Sync`；而 axum 的
 /// handler 要求跨 await 的状态是 `Send`。用 `Mutex` 包起来 ——
 /// 同时也正好把并发写串行化，这是 `try_claim` 的原子性在单进程内的保证。
+#[derive(Clone)]
 pub struct SqliteStore {
-    conn: Mutex<Connection>,
-    write_failed: AtomicBool,
-    last_probe: Mutex<Option<(Instant, bool)>>,
+    conn: Arc<Mutex<Connection>>,
+    write_failed: Arc<AtomicBool>,
+    last_probe: Arc<Mutex<Option<(Instant, bool)>>>,
 }
 
 impl SqliteStore {
@@ -98,9 +99,9 @@ impl SqliteStore {
         .context("回填历史租约 MAC 失败")?;
 
         Ok(Self {
-            conn: Mutex::new(conn),
-            write_failed: AtomicBool::new(false),
-            last_probe: Mutex::new(None),
+            conn: Arc::new(Mutex::new(conn)),
+            write_failed: Arc::new(AtomicBool::new(false)),
+            last_probe: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -179,14 +180,10 @@ fn client_text(c: &ClientId) -> String {
 }
 
 fn parse_client(s: &str) -> ClientId {
-    if let Some(hex) = s.strip_prefix("id:").or_else(|| s.strip_prefix("opt61:")) {
-        let bytes: Option<Vec<u8>> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
-            .collect();
-        if let Some(b) = bytes.filter(|b| !b.is_empty()) {
-            return ClientId::Opt61(b);
-        }
+    if let Some(hex) = s.strip_prefix("id:").or_else(|| s.strip_prefix("opt61:"))
+        && let Some(b) = crate::capture::from_hex(hex).filter(|b| !b.is_empty())
+    {
+        return ClientId::Opt61(b);
     }
     s.parse()
         .map(ClientId::Mac)
@@ -224,8 +221,16 @@ impl SqliteStore {
         let mac = lease.mac.map(|m| m.to_string());
         let mac_filter = takeover_mac.filter(|m| !m.is_zero()).map(|m| m.to_string());
         let ip_str = lease.ip.to_string();
-        let conn = self.lock();
-        let result = conn.execute(
+        let mut conn = self.lock();
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(error) => {
+                self.write_failed.store(true, Ordering::Relaxed);
+                tracing::error!(%error, "开启租约事务失败");
+                return Err(StoreError);
+            }
+        };
+        let result = tx.execute(
             "INSERT INTO leases
                  (scope_id, ip, client, mac, state, expires_at, hostname, vendor_class, created_at, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -239,6 +244,7 @@ impl SqliteStore {
                  created_at = excluded.created_at,
                  last_seen = excluded.last_seen
              WHERE leases.expires_at <= ?11
+                OR leases.state = 'free'
                 OR (leases.state != 'declined'
                     AND (leases.client = excluded.client
                          OR (?12 IS NOT NULL AND (leases.mac = ?12 OR leases.client = ?12)))
@@ -258,19 +264,22 @@ impl SqliteStore {
                 mac_filter,
             ],
         );
-        self.write_failed
-            .store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
-        let changed = result.map_err(|error| {
-            tracing::error!(%error, "写入租约失败");
-            StoreError
-        })?;
+        let changed = match result {
+            Ok(n) => n,
+            Err(error) => {
+                self.write_failed.store(true, Ordering::Relaxed);
+                tracing::error!(%error, "写入租约失败");
+                return Err(StoreError);
+            }
+        };
         if changed == 0 {
             if lease.state != LeaseState::Offered {
+                self.write_failed.store(false, Ordering::Relaxed);
                 return Ok(false);
             }
             // 重发 DISCOVER 时保留原 ACK 的整条记录。一次 UPDATE 未改动也可能
             // 是地址被别的客户端持有，只有这里确认原绑定后才可以重发 OFFER。
-            let exists: bool = conn
+            let exists: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM leases WHERE scope_id = ?1 AND ip = ?2
                          AND state = 'bound' AND expires_at > ?4
@@ -289,19 +298,20 @@ impl SqliteStore {
                     StoreError
                 })?;
             if !exists {
+                self.write_failed.store(false, Ordering::Relaxed);
                 return Ok(false);
             }
         }
 
         let delete_res = if lease.state == LeaseState::Bound {
-            conn.execute(
+            tx.execute(
                 "DELETE FROM leases
                  WHERE scope_id = ?1 AND ip != ?2 AND state != 'declined'
                    AND (client = ?3 OR (?4 IS NOT NULL AND (mac = ?4 OR client = ?4)))",
                 params![lease.scope_id.0 as i64, ip_str, client, mac_filter],
             )
         } else {
-            conn.execute(
+            tx.execute(
                 "DELETE FROM leases
                  WHERE scope_id = ?1 AND ip != ?2 AND state != 'declined'
                    AND (state != 'bound' OR expires_at <= ?5)
@@ -316,12 +326,17 @@ impl SqliteStore {
             )
         };
         if let Err(error) = delete_res {
-            self.write_failed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.write_failed.store(true, Ordering::Relaxed);
             tracing::error!(%error, "清理同客户端旧租约失败");
             return Err(StoreError);
         }
 
+        if let Err(error) = tx.commit() {
+            self.write_failed.store(true, Ordering::Relaxed);
+            tracing::error!(%error, "提交租约事务失败");
+            return Err(StoreError);
+        }
+        self.write_failed.store(false, Ordering::Relaxed);
         Ok(true)
     }
 }
@@ -369,7 +384,7 @@ impl LeaseStore for SqliteStore {
     }
 
     fn insert(&mut self, lease: Lease) {
-        let _ = self.lock().execute(
+        let res = self.lock().execute(
             "INSERT INTO leases
                  (scope_id, ip, client, mac, state, expires_at, hostname, vendor_class, created_at, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -395,6 +410,10 @@ impl LeaseStore for SqliteStore {
                 lease.last_seen as i64,
             ],
         );
+        if let Err(error) = res {
+            self.write_failed.store(true, Ordering::Relaxed);
+            tracing::error!(%error, "写入租约记录失败");
+        }
     }
 
     /// **一条带条件的原子写** —— 这是整个后端存在的理由。
@@ -416,8 +435,16 @@ impl LeaseStore for SqliteStore {
     }
 
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
-        let existed = self
-            .lock()
+        let mut conn = self.lock();
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(error) => {
+                self.write_failed.store(true, Ordering::Relaxed);
+                tracing::error!(%error, "开启删除租约事务失败");
+                return None;
+            }
+        };
+        let existed = tx
             .query_row(
                 "SELECT * FROM leases WHERE scope_id = ?1 AND ip = ?2",
                 params![scope.0 as i64, ip.to_string()],
@@ -426,64 +453,62 @@ impl LeaseStore for SqliteStore {
             .optional()
             .ok()
             .flatten()?;
-        let _ = self.lock().execute(
+        if let Err(error) = tx.execute(
             "DELETE FROM leases WHERE scope_id = ?1 AND ip = ?2",
             params![scope.0 as i64, ip.to_string()],
-        );
+        ) {
+            self.write_failed.store(true, Ordering::Relaxed);
+            tracing::error!(%error, "删除租约失败");
+            return None;
+        }
+        if let Err(error) = tx.commit() {
+            self.write_failed.store(true, Ordering::Relaxed);
+            tracing::error!(%error, "提交删除租约事务失败");
+            return None;
+        }
         Some(existed)
     }
 
     fn all(&self) -> Vec<Lease> {
         let conn = self.lock();
-        let Ok(mut stmt) = conn.prepare("SELECT * FROM leases ORDER BY scope_id, ip") else {
+        let Ok(mut stmt) = conn.prepare("SELECT * FROM leases") else {
             return Vec::new();
         };
-        stmt.query_map([], Self::row_to_lease)
+        let mut list: Vec<Lease> = stmt
+            .query_map([], Self::row_to_lease)
             .map(|rows| rows.filter_map(Result::ok).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        list.sort_by_key(|l| (l.scope_id, l.ip));
+        list
     }
 
     fn reap(&mut self, now: UnixTime) -> usize {
-        // DECLINE 的记录留到隔离期满，否则刚被拒的地址会立刻被重新发出去
-        self.lock()
-            .execute(
-                "DELETE FROM leases WHERE expires_at <= ?1",
-                params![now as i64],
-            )
-            .unwrap_or(0)
+        // DECLINE 的记录留到隔离期满（expires_at），到期后连同其他过期租约一并回收
+        match self.lock().execute(
+            "DELETE FROM leases WHERE expires_at <= ?1",
+            params![now as i64],
+        ) {
+            Ok(n) => n,
+            Err(error) => {
+                self.write_failed.store(true, Ordering::Relaxed);
+                tracing::error!(%error, "回收过期租约失败");
+                0
+            }
+        }
     }
 
     fn clear_scope(&mut self, scope: ScopeId) -> usize {
-        self.lock()
-            .execute(
-                "DELETE FROM leases WHERE scope_id = ?1",
-                params![scope.0 as i64],
-            )
-            .unwrap_or(0)
-    }
-
-    fn usable_by(&self, scope: ScopeId, ip: Ipv4Addr, client: &ClientId, now: UnixTime) -> bool {
-        self.lock()
-            .query_row(
-                "SELECT client, state, expires_at FROM leases
-                 WHERE scope_id = ?1 AND ip = ?2",
-                params![scope.0 as i64, ip.to_string()],
-                |row| {
-                    let holder: String = row.get(0)?;
-                    let state: String = row.get(1)?;
-                    let expires: i64 = row.get(2)?;
-                    Ok(if holder == client_text(client) {
-                        parse_state(&state) != LeaseState::Declined
-                    } else {
-                        expires as UnixTime <= now
-                    })
-                },
-            )
-            .optional()
-            .ok()
-            .flatten()
-            // 没有记录就是空闲的
-            .unwrap_or(true)
+        match self.lock().execute(
+            "DELETE FROM leases WHERE scope_id = ?1",
+            params![scope.0 as i64],
+        ) {
+            Ok(n) => n,
+            Err(error) => {
+                self.write_failed.store(true, Ordering::Relaxed);
+                tracing::error!(%error, "清空作用域租约失败");
+                0
+            }
+        }
     }
 }
 
@@ -495,12 +520,12 @@ impl SqliteStore {
             .unwrap_or(0) as usize
     }
 
-    /// 该作用域里此刻还占着地址的条数。
+    /// 该作用域里此刻还占着地址的条数（与 `Lease::is_active` 一致：仅计 offered / bound）。
     pub fn used_in(&self, scope: ScopeId, now: UnixTime) -> u64 {
         self.lock()
             .query_row(
                 "SELECT COUNT(*) FROM leases
-                 WHERE scope_id = ?1 AND expires_at > ?2 AND state != 'free'",
+                 WHERE scope_id = ?1 AND expires_at > ?2 AND state IN ('offered', 'bound')",
                 params![scope.0 as i64, now as i64],
                 |row| row.get::<_, i64>(0),
             )

@@ -60,6 +60,8 @@ pub enum DropReason {
     ChoseAnotherServer,
     /// DECLINE 缺少 option 50，不知道该隔离哪个地址
     DeclineWithoutAddress,
+    /// DECLINE 的地址不属于当前作用域或正由其他客户端有效持有
+    DeclineNotOwned,
     /// RELEASE 缺少 ciaddr
     ReleaseWithoutAddress,
     /// RELEASE 的地址不属于该客户端 —— 可能是伪造报文
@@ -141,11 +143,19 @@ impl ServerConfig {
 
     pub fn select_scope(&self, req: &Message, ctx: &RecvCtx) -> Result<&Scope, DropReason> {
         let key = Self::scope_key(req, ctx);
-        let matched: Vec<&Scope> = self.scopes.iter().filter(|s| s.contains(key)).collect();
-        match matched.iter().find(|s| s.enabled) {
-            Some(s) => Ok(s),
-            None if matched.is_empty() => Err(DropReason::NoMatchingScope),
-            None => Err(DropReason::ScopeDisabled),
+        let mut saw_disabled = false;
+        for scope in &self.scopes {
+            if scope.contains(key) {
+                if scope.enabled {
+                    return Ok(scope);
+                }
+                saw_disabled = true;
+            }
+        }
+        if saw_disabled {
+            Err(DropReason::ScopeDisabled)
+        } else {
+            Err(DropReason::NoMatchingScope)
         }
     }
 
@@ -245,10 +255,10 @@ pub fn vendor_class(msg: &Message) -> Option<String> {
     }
 }
 
-/// 客户端请求的租期，受作用域上限约束。
+/// 客户端请求的租期，受作用域上限约束；请求 0 秒时回退到作用域默认租期。
 fn requested_lease_secs(msg: &Message, scope: &Scope) -> u32 {
     match msg.opts().get(OptionCode::AddressLeaseTime) {
-        Some(DhcpOption::AddressLeaseTime(secs)) => (*secs).min(scope.lease_secs),
+        Some(DhcpOption::AddressLeaseTime(secs)) if *secs > 0 => (*secs).min(scope.lease_secs),
         _ => scope.lease_secs,
     }
 }
@@ -603,7 +613,11 @@ fn on_request<S: LeaseStore + ?Sized>(
     let mac = hardware_mac(req, client).or_else(|| existing.as_ref().and_then(|l| l.mac));
     let created_at = if let Some(l) = existing.as_ref() {
         l.created_at
-    } else if let (Some(res), Some(hw)) = (scope.reservation_for(client, mac), mac) {
+    } else if scope
+        .reservation_identifiers
+        .contains(&crate::scope::ReservationIdentifier::HwAddress)
+        && let (Some(res), Some(hw)) = (scope.reservation_for(client, mac), mac)
+    {
         match store.try_get_by_ip(scope.id, res.ip) {
             Ok(Some(l)) if !l.is_expired(ctx.now) && l.hardware_mac() == Some(hw) => l.created_at,
             Ok(_) => ctx.now,
@@ -661,10 +675,27 @@ fn on_decline<S: LeaseStore + ?Sized>(
     client: &ClientId,
     ctx: RecvCtx,
 ) -> Outcome {
+    if let Some(sid) = server_ident(req)
+        && sid != ctx.server_ip
+    {
+        return Outcome::Drop(DropReason::ChoseAnotherServer);
+    }
     // 客户端 ARP 探测发现地址已被占用。把它隔离一段时间，别再发出去。
     let Some(bad) = requested_ip(req) else {
         return Outcome::Drop(DropReason::DeclineWithoutAddress);
     };
+    if !scope.contains(bad) {
+        return Outcome::Drop(DropReason::DeclineNotOwned);
+    }
+    match store.try_get_by_ip(scope.id, bad) {
+        Ok(Some(l))
+            if l.state == LeaseState::Bound && !l.is_expired(ctx.now) && &l.client != client =>
+        {
+            return Outcome::Drop(DropReason::DeclineNotOwned);
+        }
+        Ok(_) => {}
+        Err(_) => return Outcome::Drop(DropReason::StorageUnavailable),
+    }
     store.insert(Lease {
         ip: bad,
         client: client.clone(),
@@ -714,10 +745,12 @@ fn on_inform(scope: &Scope, req: &Message, client: &ClientId, ctx: RecvCtx) -> O
     msg.opts_mut().remove(OptionCode::Renewal);
     msg.opts_mut().remove(OptionCode::Rebinding);
 
-    let dest = if req.ciaddr().is_unspecified() {
-        ReplyDest::Broadcast
-    } else {
+    let dest = if !req.ciaddr().is_unspecified() {
         ReplyDest::Unicast(req.ciaddr())
+    } else if !req.giaddr().is_unspecified() {
+        ReplyDest::Relay(req.giaddr())
+    } else {
+        ReplyDest::Broadcast
     };
     Outcome::Reply(Reply {
         msg,

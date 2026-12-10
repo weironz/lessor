@@ -113,12 +113,30 @@ pub async fn sweeper(state: crate::state::AppState, occupied: Occupied, every: D
     tokio::time::sleep(Duration::from_secs(3)).await;
     // interval 的第一拍是立刻返回的，所以这里就是"睡够 3 秒就开扫"
     let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut cursors: HashMap<lessor_core::ScopeId, usize> = HashMap::new();
 
     loop {
         tick.tick().await;
         occupied.forget_stale();
 
         let (scopes, listeners) = state.scopes_and_listeners().await;
+        let active_leases = state.leases().await;
+        let current = crate::state::now();
+        let mut leased_by_scope: HashMap<
+            lessor_core::ScopeId,
+            std::collections::HashSet<Ipv4Addr>,
+        > = HashMap::new();
+        for lease in active_leases {
+            if lease.is_active(current) {
+                leased_by_scope
+                    .entry(lease.scope_id)
+                    .or_default()
+                    .insert(lease.ip);
+            }
+        }
+        cursors.retain(|sid, _| scopes.iter().any(|s| s.id == *sid));
+
         for scope in &scopes {
             if !scope.enabled {
                 continue;
@@ -131,14 +149,28 @@ pub async fn sweeper(state: crate::state::AppState, occupied: Occupied, every: D
                 continue;
             };
 
-            // 只探还没分出去的地址。一轮最多探 256 个，网段大时分批轮转，
+            // 只探还没分出去的地址。一轮最多探 256 个，网段大时按游标分批轮转，
             // 免得一次灌太多 ARP 出去把交换机惹毛。
-            let leased = state.leased_ips(scope.id).await;
-            let candidates: Vec<Ipv4Addr> = scope
+            let leased = leased_by_scope.get(&scope.id);
+            let offset = cursors.entry(scope.id).or_insert(0);
+            let mut candidates: Vec<Ipv4Addr> = scope
                 .poolable_addrs()
-                .filter(|ip| !leased.contains(ip) && *ip != bind)
+                .filter(|ip| leased.is_none_or(|set| !set.contains(ip)) && *ip != bind)
+                .skip(*offset)
                 .take(256)
                 .collect();
+            if candidates.len() < 256 {
+                *offset = 0;
+            } else {
+                *offset = offset.saturating_add(candidates.len());
+            }
+            if candidates.is_empty() && *offset == 0 {
+                candidates = scope
+                    .poolable_addrs()
+                    .filter(|ip| leased.is_none_or(|set| !set.contains(ip)) && *ip != bind)
+                    .take(256)
+                    .collect();
+            }
             if candidates.is_empty() {
                 continue;
             }
@@ -164,7 +196,11 @@ pub const PROBE_MAC: [u8; 6] = [0x02, b'l', b'e', b's', b's', 0x01];
 /// 建一个"以客户端身份收包"的 socket。
 ///
 /// 单独抽出来是因为端口的选择就是这里唯一容易错、且错了会静默的地方。
-fn probe_socket(bind: Ipv4Addr, client_port: u16) -> Result<tokio::net::UdpSocket> {
+fn probe_socket(
+    bind: Ipv4Addr,
+    iface: Option<&str>,
+    client_port: u16,
+) -> Result<tokio::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -173,9 +209,25 @@ fn probe_socket(bind: Ipv4Addr, client_port: u16) -> Result<tokio::net::UdpSocke
     sock.set_reuse_address(true)?;
     sock.set_broadcast(true)?;
     sock.set_nonblocking(true)?;
-    sock.bind(&std::net::SocketAddrV4::new(bind, client_port).into())
+    // Linux 上绑具体 IP 收不到 255.255.255.255 广播 OFFER，必须绑 0.0.0.0 + SO_BINDTODEVICE
+    #[cfg(target_os = "linux")]
+    let bind_ip = {
+        if let Some(name) = iface.filter(|s| !s.is_empty()) {
+            sock.bind_device(Some(name.as_bytes()))
+                .with_context(|| format!("冲突探测绑定网卡 {name} 失败"))?;
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            bind
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let bind_ip = {
+        let _ = iface;
+        bind
+    };
+    sock.bind(&std::net::SocketAddrV4::new(bind_ip, client_port).into())
         .with_context(|| {
-            format!("绑不上 {bind}:{client_port} —— 无法检查同网段是否已有 DHCP 服务器")
+            format!("绑不上 {bind_ip}:{client_port} —— 无法检查同网段是否已有 DHCP 服务器")
         })?;
     Ok(tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(
         sock,
@@ -197,10 +249,14 @@ fn probe_socket(bind: Ipv4Addr, client_port: u16) -> Result<tokio::net::UdpSocke
 /// 所以绑不上时返回 `Err` 让调用方如实说"没查成"。
 /// （这是 M2 那个"应答源端口必须是 67"的镜像，实测见
 /// `docs/pxe-source-port.md`。）
-pub async fn detect_foreign_servers(bind: Ipv4Addr, wait: Duration) -> Result<Vec<Ipv4Addr>> {
-    let sock = probe_socket(bind, FOREIGN_CLIENT_PORT)?;
+pub async fn detect_foreign_servers(
+    bind: Ipv4Addr,
+    iface: Option<&str>,
+    wait: Duration,
+) -> Result<Vec<Ipv4Addr>> {
+    let sock = probe_socket(bind, iface, FOREIGN_CLIENT_PORT)?;
 
-    let xid = 0x1e55_0001_u32;
+    let xid = 0x1e55_0001_u32 ^ u32::from(bind);
     let probe = discovery::dhcp_discover(xid, PROBE_MAC);
     sock.send_to(&probe, ("255.255.255.255", FOREIGN_SERVER_PORT))
         .await
@@ -262,7 +318,7 @@ mod tests {
         // 根本不看请求从哪个端口来。绑临时端口就一个应答都收不到，
         // 于是"本网段有没有别的 DHCP"永远答"没有" —— 一个假的全清信号。
         // 实测：同一个 DISCOVER 打到 MAAS，绑 68 收到 OFFER，绑临时端口收到 0 个。
-        let sock = probe_socket(Ipv4Addr::LOCALHOST, 16068).expect("应能绑上");
+        let sock = probe_socket(Ipv4Addr::LOCALHOST, None, 16068).expect("应能绑上");
         assert_eq!(sock.local_addr().unwrap().port(), 16068);
     }
 
@@ -270,8 +326,8 @@ mod tests {
     async fn probe_socket_coexists_with_an_existing_client_on_that_port() {
         // 真实机器的 68 端口上几乎总有系统自己的 DHCP 客户端。
         // 没有 SO_REUSEADDR 的话第二个绑不上，检查就做不成了。
-        let held = probe_socket(Ipv4Addr::LOCALHOST, 16069).expect("第一个应能绑上");
-        let second = probe_socket(Ipv4Addr::LOCALHOST, 16069);
+        let held = probe_socket(Ipv4Addr::LOCALHOST, None, 16069).expect("第一个应能绑上");
+        let second = probe_socket(Ipv4Addr::LOCALHOST, None, 16069);
         assert!(second.is_ok(), "端口已被占用时仍应能绑上");
         drop(held);
     }

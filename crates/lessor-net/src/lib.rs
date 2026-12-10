@@ -80,7 +80,7 @@ pub struct Ipv4Cidr {
 }
 
 impl Ipv4Cidr {
-    pub fn network(&self) -> Ipv4Addr {
+    pub fn netmask(&self) -> Ipv4Addr {
         let mask = if self.prefix >= 32 {
             u32::MAX
         } else {
@@ -88,7 +88,16 @@ impl Ipv4Cidr {
                 .checked_shl(32 - u32::from(self.prefix))
                 .unwrap_or(0)
         };
-        Ipv4Addr::from(u32::from(self.addr) & mask)
+        Ipv4Addr::from(mask)
+    }
+
+    pub fn network(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.addr) & u32::from(self.netmask()))
+    }
+
+    pub fn broadcast(&self) -> Ipv4Addr {
+        let mask = u32::from(self.netmask());
+        Ipv4Addr::from((u32::from(self.addr) & mask) | !mask)
     }
 }
 
@@ -132,8 +141,8 @@ fn netmask_to_prefix(mask: Ipv4Addr) -> u8 {
     u32::from(mask).count_ones() as u8
 }
 
-/// 列出本机所有网卡。
-pub fn interfaces() -> Result<Vec<Interface>> {
+/// 列出本机所有网卡（不查询链路状态）。
+fn enumerate_raw_interfaces() -> Result<Vec<Interface>> {
     use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 
     let raw = NetworkInterface::show().map_err(|e| NetError::Enumerate(e.to_string()))?;
@@ -176,7 +185,12 @@ pub fn interfaces() -> Result<Vec<Interface>> {
         }
         entry.has_address = !entry.ipv4.is_empty();
     }
+    Ok(out)
+}
 
+/// 列出本机所有网卡。
+pub fn interfaces() -> Result<Vec<Interface>> {
+    let mut out = enumerate_raw_interfaces()?;
     for entry in &mut out {
         entry.link_state = platform::link_state(&entry.name, entry.index);
     }
@@ -187,17 +201,24 @@ pub fn interfaces() -> Result<Vec<Interface>> {
 
 /// 按名字取一块网卡。
 pub fn interface(name: &str) -> Result<Interface> {
-    interfaces()?
+    let mut found = enumerate_raw_interfaces()?
         .into_iter()
         .find(|i| i.name == name)
-        .ok_or_else(|| NetError::NoSuchInterface(name.to_owned()))
+        .ok_or_else(|| NetError::NoSuchInterface(name.to_owned()))?;
+    found.link_state = platform::link_state(&found.name, found.index);
+    Ok(found)
 }
 
 /// 找出拥有指定地址的网卡 —— 配置里只给了 `server_ip` 时用它反查网卡名。
 pub fn interface_with_address(addr: Ipv4Addr) -> Result<Option<Interface>> {
-    Ok(interfaces()?
+    let Some(mut found) = enumerate_raw_interfaces()?
         .into_iter()
-        .find(|i| i.ipv4.iter().any(|c| c.addr == addr)))
+        .find(|i| i.ipv4.iter().any(|c| c.addr == addr))
+    else {
+        return Ok(None);
+    };
+    found.link_state = platform::link_state(&found.name, found.index);
+    Ok(Some(found))
 }
 
 #[cfg(test)]

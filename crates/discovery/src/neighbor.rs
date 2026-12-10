@@ -34,8 +34,7 @@ fn parse_line(line: &str) -> Option<Neighbor> {
             continue;
         }
         if mac.is_none()
-            && looks_like_mac(t)
-            && let Ok(m) = t.parse::<MacAddr>()
+            && let Some(m) = parse_neighbor_mac(t)
         {
             // 全零和广播地址是占位，不是真实邻居
             if !m.is_zero() && m.0 != [0xff; 6] {
@@ -46,27 +45,51 @@ fn parse_line(line: &str) -> Option<Neighbor> {
     Some(Neighbor { ip: ip?, mac: mac? })
 }
 
-/// MAC 的形状：恰好 12 个十六进制字符，中间只允许 `:` `-` `.` 分隔。
+/// 严格解析邻居表里的 MAC 地址：
+/// - 6 组由 `:` 或 `-` 分隔的 1~2 位十六进制字节（兼容 Linux、Windows 以及省略前导零的 macOS `arp -an`）
+/// - 3 组由 `.` 分隔的 4 位十六进制（Cisco 风格 `aabb.ccdd.eeff`）
 ///
-/// 不能只看"能否解析"—— `MacAddr::from_str` 是宽容的，纯数字的
-/// 接口序号之类也可能凑巧被接受。
-fn looks_like_mac(s: &str) -> bool {
-    let hex = s.chars().filter(|c| c.is_ascii_hexdigit()).count();
-    let seps = s
-        .chars()
-        .filter(|c| *c == ':' || *c == '-' || *c == '.')
-        .count();
-    hex == 12
-        && seps > 0
-        && s.chars()
-            .all(|c| c.is_ascii_hexdigit() || ":-.".contains(c))
+/// 拒绝 IPv4（4 组点分十进制）和 IPv6 地址，避免误认成 MAC。
+fn parse_neighbor_mac(s: &str) -> Option<MacAddr> {
+    if let Some(sep) = [':', '-'].into_iter().find(|&c| s.contains(c)) {
+        let mut out = [0u8; 6];
+        let mut count = 0usize;
+        for part in s.split(sep) {
+            if count >= 6
+                || part.is_empty()
+                || part.len() > 2
+                || !part.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            out[count] = u8::from_str_radix(part, 16).ok()?;
+            count += 1;
+        }
+        return (count == 6).then_some(MacAddr(out));
+    }
+    if s.contains('.') {
+        let mut out = [0u8; 6];
+        let mut count = 0usize;
+        for part in s.split('.') {
+            if count >= 3 || part.len() != 4 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let val = u16::from_str_radix(part, 16).ok()?;
+            out[count * 2] = (val >> 8) as u8;
+            out[count * 2 + 1] = (val & 0xff) as u8;
+            count += 1;
+        }
+        return (count == 3).then_some(MacAddr(out));
+    }
+    None
 }
 
 fn parse_table(text: &str) -> Vec<Neighbor> {
+    let mut seen = std::collections::HashSet::new();
     let mut out: Vec<Neighbor> = Vec::new();
     for line in text.lines() {
         if let Some(n) = parse_line(line)
-            && !out.iter().any(|e| e.ip == n.ip)
+            && seen.insert(n.ip)
         {
             out.push(n);
         }
@@ -153,12 +176,13 @@ IP address       HW type     Flags       HW address            Mask     Device
 ? (192.168.88.77) at (incomplete) on en0 ifscope [ethernet]
 ";
         let n = parse_table(raw);
-        // macOS 会省掉前导零，MacAddr 的解析要求恰好 12 个十六进制字符，
-        // 所以这种缩写形式解析不了 —— 这是已知取舍，不影响主用途
-        assert!(
-            n.iter().all(|x| x.ip != ip(192, 168, 88, 77)),
-            "incomplete 的条目不该出现"
-        );
+        assert_eq!(n.len(), 2, "应兼容 macOS 省略前导零的 MAC 格式");
+        assert_eq!(n[0].ip, ip(192, 168, 88, 10));
+        assert_eq!(n[0].mac.to_string(), "ac:1f:6b:8e:00:01");
+        assert_eq!(n[1].ip, ip(192, 168, 88, 1));
+        assert_eq!(n[1].mac.to_string(), "00:0c:29:aa:bb:cc");
+        assert!(parse_line("192.168.88.10 192.168.100.123").is_none());
+        assert!(parse_line("192.168.88.10 2001:db8::1234:5").is_none());
     }
 
     #[test]
@@ -174,13 +198,18 @@ IP address       HW type     Flags       HW address            Mask     Device
 
     #[test]
     fn interface_indexes_are_not_mistaken_for_macs() {
-        // 0xb 之类的接口序号不该被当成 MAC
-        assert!(!looks_like_mac("0xb"));
-        assert!(!looks_like_mac("192.168.88.1"));
-        assert!(!looks_like_mac("ac1f6b8e0001"), "没有分隔符的不算");
-        assert!(looks_like_mac("ac-1f-6b-8e-00-01"));
-        assert!(looks_like_mac("ac:1f:6b:8e:00:01"));
-        assert!(looks_like_mac("ac1f.6b8e.0001"));
+        // 0xb 之类的接口序号、IPv4/IPv6 地址、无分隔符字符串都不该被当成 MAC
+        assert!(parse_neighbor_mac("0xb").is_none());
+        assert!(parse_neighbor_mac("192.168.88.1").is_none());
+        assert!(parse_neighbor_mac("192.168.100.123").is_none());
+        assert!(parse_neighbor_mac("2001:db8::1234:5").is_none());
+        assert!(
+            parse_neighbor_mac("ac1f6b8e0001").is_none(),
+            "没有分隔符的不算"
+        );
+        assert!(parse_neighbor_mac("ac-1f-6b-8e-00-01").is_some());
+        assert!(parse_neighbor_mac("ac:1f:6b:8e:00:01").is_some());
+        assert!(parse_neighbor_mac("ac1f.6b8e.0001").is_some());
     }
 
     #[test]

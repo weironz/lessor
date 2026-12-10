@@ -81,31 +81,23 @@ impl Options {
     }
 }
 
+fn host_count(cidr: Ipv4Cidr) -> u64 {
+    let net = u64::from(u32::from(cidr.network()));
+    let bcast = u64::from(u32::from(cidr.broadcast()));
+    bcast.saturating_sub(net).saturating_sub(1)
+}
+
 fn hosts(cidr: Ipv4Cidr) -> Vec<Ipv4Addr> {
-    let mask = if cidr.prefix >= 32 {
-        u32::MAX
-    } else {
-        u32::MAX
-            .checked_shl(32 - u32::from(cidr.prefix))
-            .unwrap_or(0)
-    };
-    let net = u32::from(cidr.addr) & mask;
-    let bcast = net | !mask;
-    if bcast <= net + 1 {
+    let net = u32::from(cidr.network());
+    let bcast = u32::from(cidr.broadcast());
+    if bcast.saturating_sub(net) <= 1 {
         return Vec::new();
     }
     ((net + 1)..bcast).map(Ipv4Addr::from).collect()
 }
 
 fn broadcast_of(cidr: Ipv4Cidr) -> Ipv4Addr {
-    let mask = if cidr.prefix >= 32 {
-        u32::MAX
-    } else {
-        u32::MAX
-            .checked_shl(32 - u32::from(cidr.prefix))
-            .unwrap_or(0)
-    };
-    Ipv4Addr::from((u32::from(cidr.addr) & mask) | !mask)
+    cidr.broadcast()
 }
 
 /// 发现结果必须属于选定的二层子网，并且只能是可分配给主机的 IPv4 单播
@@ -121,15 +113,8 @@ fn is_host_in(cidr: Ipv4Cidr, ip: Ipv4Addr) -> bool {
         return false;
     }
 
-    let mask = if cidr.prefix >= 32 {
-        u32::MAX
-    } else {
-        u32::MAX
-            .checked_shl(32 - u32::from(cidr.prefix))
-            .unwrap_or(0)
-    };
-    let network = u32::from(cidr.addr) & mask;
-    let broadcast = network | !mask;
+    let network = u32::from(cidr.network());
+    let broadcast = u32::from(cidr.broadcast());
     let value = u32::from(ip);
     value > network && value < broadcast
 }
@@ -172,7 +157,10 @@ pub async fn scan(opts: Options) -> Vec<Device> {
         };
 
     // 先记下已经在表里的 —— 这些是设备主动说过话留下的
-    let before: Vec<Neighbor> = neighbor::neighbors();
+    let before: Vec<Neighbor> = tokio::task::spawn_blocking(neighbor::neighbors)
+        .await
+        .unwrap_or_default();
+    let before_ips: std::collections::HashSet<Ipv4Addr> = before.iter().map(|n| n.ip).collect();
     for n in &before {
         if is_host_in(opts.on, n.ip) {
             add(n.ip, Some(n.mac), Method::Neighbor, false, None);
@@ -181,11 +169,18 @@ pub async fn scan(opts: Options) -> Vec<Device> {
 
     // RMCP：既广播也逐个单播。不少 BMC 只认单播。
     let mut rmcp_targets = vec![broadcast_of(opts.on)];
-    let all = hosts(opts.on);
-    let small_enough = (all.len() as u32) <= opts.sweep_limit;
-    if opts.sweep && small_enough {
-        rmcp_targets.extend(all.iter().copied().filter(|h| is_host_in(opts.on, *h)));
-    }
+    let total_hosts = host_count(opts.on);
+    let small_enough = total_hosts <= u64::from(opts.sweep_limit);
+    let sweep_targets: Vec<Ipv4Addr> = if opts.sweep && small_enough {
+        let targets: Vec<Ipv4Addr> = hosts(opts.on)
+            .into_iter()
+            .filter(|h| is_host_in(opts.on, *h))
+            .collect();
+        rmcp_targets.extend(targets.iter().copied());
+        targets
+    } else {
+        Vec::new()
+    };
     match rmcp::sweep(&rmcp_targets, opts.on.addr, opts.wait).await {
         Ok(rs) => {
             for r in rs {
@@ -210,19 +205,18 @@ pub async fn scan(opts: Options) -> Vec<Device> {
 
     // UDP 探测整个网段，然后看邻居表多出了谁
     if opts.sweep && small_enough {
-        let targets: Vec<Ipv4Addr> = all
-            .into_iter()
-            .filter(|h| is_host_in(opts.on, *h))
-            .collect();
-        if let Err(e) = provoke(&targets, opts.on.addr).await {
+        if let Err(e) = provoke(&sweep_targets, opts.on.addr).await {
             debug!(error = %e, "UDP 探测失败");
         }
         tokio::time::sleep(opts.wait).await;
-        for n in neighbor::neighbors() {
+        let after = tokio::task::spawn_blocking(neighbor::neighbors)
+            .await
+            .unwrap_or_default();
+        for n in after {
             if !is_host_in(opts.on, n.ip) {
                 continue;
             }
-            let known = before.iter().any(|b| b.ip == n.ip);
+            let known = before_ips.contains(&n.ip);
             add(
                 n.ip,
                 Some(n.mac),
@@ -237,7 +231,7 @@ pub async fn scan(opts: Options) -> Vec<Device> {
         }
     } else if opts.sweep {
         debug!(
-            hosts = hosts(opts.on).len(),
+            hosts = total_hosts,
             limit = opts.sweep_limit,
             "网段过大，跳过逐个探测"
         );
@@ -270,15 +264,14 @@ pub async fn probe_occupied(
     // 给系统一点时间完成 ARP 交互并写进邻居表
     tokio::time::sleep(Duration::from_millis(600)).await;
 
-    let table = neighbor::neighbors();
+    let table = tokio::task::spawn_blocking(neighbor::neighbors)
+        .await
+        .unwrap_or_default();
+    let by_ip: std::collections::HashMap<Ipv4Addr, MacAddr> =
+        table.into_iter().map(|n| (n.ip, n.mac)).collect();
     targets
         .iter()
-        .filter_map(|ip| {
-            table
-                .iter()
-                .find(|n| n.ip == *ip)
-                .map(|n| (*ip, Some(n.mac)))
-        })
+        .filter_map(|ip| by_ip.get(ip).map(|mac| (*ip, Some(*mac))))
         .collect()
 }
 
@@ -326,7 +319,10 @@ pub fn is_dhcp_reply_to(buf: &[u8], xid: u32) -> bool {
         }
         let Some(&len) = buf.get(i + 1) else { break };
         let len = len as usize;
-        if buf[i] == 53 {
+        if i + 2 + len > buf.len() {
+            break;
+        }
+        if buf[i] == 53 && len == 1 {
             return matches!(buf.get(i + 2), Some(2 | 5));
         }
         i += 2 + len;
@@ -369,9 +365,12 @@ mod tests {
 
     #[test]
     fn tiny_subnets_have_no_hosts_to_scan() {
-        // /31 和 /32 上没有可枚举的主机位，不该产生无意义的探测
+        // /31 和 /32（含 255.255.255.255/32）上没有可枚举的主机位，不该溢出或产生探测
         assert!(hosts(cidr(10, 0, 0, 1, 31)).is_empty());
         assert!(hosts(cidr(10, 0, 0, 1, 32)).is_empty());
+        assert!(hosts(cidr(255, 255, 255, 255, 32)).is_empty());
+        assert_eq!(host_count(cidr(255, 255, 255, 255, 32)), 0);
+        assert_eq!(host_count(cidr(10, 0, 0, 1, 1)), (1u64 << 31) - 2);
     }
 
     #[test]
