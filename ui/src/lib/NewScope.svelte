@@ -17,9 +17,9 @@
   let relayRouter = $state('')
   let poolStart = $state('')
   let poolEnd = $state('')
-  // 默认 1 小时（3600 秒）：18+ GiB 镜像千兆多台并发拉取时，initramfs 阶段无续租进程，
-  // 短租期（如 300s）容易中途过期；需要逐台快速插线定位时可在下拉中手动切短租期。
-  let leaseSecs = $state('3600')
+  // 默认 24 小时（86400 秒）：同时覆盖 18+ GiB 大镜像装机与常驻场景；
+  // 动态 PXE 引导自动收敛为 10 分钟，且地址池紧张时服务端会自动探测并回收已离线旧租约。
+  let leaseSecs = $state('86400')
   let busy = $state(false)
   let err = $state(null)
 
@@ -190,29 +190,29 @@
         <input bind:value={poolEnd} spellcheck="false" placeholder="结束" aria-label="地址池结束" />
       </div>
 
-      <label for="lease-secs">租期</label>
-      <select id="lease-secs" bind:value={leaseSecs}>
-        <option value="120">2 分钟（仅逐台快速插线定位）</option>
-        <option value="300">5 分钟（仅单机定位，不适合拉大镜像）</option>
-        <option value="1800">30 分钟（轻量 PXE / 小镜像）</option>
-        <option value="3600">1 小时（常规与装机推荐）</option>
-        <option value="7200">2 小时（18+ GiB 大镜像并发装机推荐）</option>
-        <option value="14400">4 小时（大规模并发装机）</option>
-        <option value="86400">24 小时（常驻网段）</option>
-      </select>
-      {#if Number(leaseSecs) < 1800}
-        <p class="lease-tip warn">
-          当前租期不足 30 分钟：Ubuntu Live / initramfs 阶段无后台续租进程，千兆并发拉取 18+ GiB 大镜像容易中途过期，装机场景建议设为 1 小时以上。
-        </p>
-      {:else}
-        <p class="lease-tip">
-          装机提示：多台千兆并发拉取 18+ GiB 大镜像建议选用 1–4 小时租期，覆盖 initramfs 全程。
-        </p>
-      {/if}
+      <details class="advanced">
+        <summary>高级选项（租期自动管理：默认 24 小时）</summary>
+        <div class="adv-body">
+          <label for="lease-secs">租期（秒）</label>
+          <input id="lease-secs" bind:value={leaseSecs} inputmode="numeric" spellcheck="false" />
+          <div class="chips">
+            <button type="button" class="chip" onclick={() => (leaseSecs = '3600')}>1 小时</button>
+            <button type="button" class="chip" onclick={() => (leaseSecs = '86400')}>24 小时（默认）</button>
+          </div>
+          <p class="lease-tip">
+            默认 24 小时可同时覆盖大镜像装机与常驻网段；动态 PXEClient 自动限为 10 分钟，地址池紧张时会自动回收已离线旧租约。
+          </p>
+          {#if Number(leaseSecs) > 0 && Number(leaseSecs) < 1800}
+            <p class="lease-tip warn">
+              租期短于 30 分钟时，无后台续租的装机拉镜像阶段可能中途过期。
+            </p>
+          {/if}
+        </div>
+      </details>
 
       {#if err}<p class="err">{err}</p>{/if}
 
-      <button type="submit" disabled={busy || !poolStart.trim() || !poolEnd.trim() || (mode === 'direct' ? !picked : !relayListener || !relaySubnet.trim() || !relayPrefix.trim() || !relayRouter.trim())}>
+      <button type="submit" disabled={busy || !poolStart.trim() || !poolEnd.trim() || !Number.isInteger(Number(leaseSecs)) || Number(leaseSecs) < 30 || (mode === 'direct' ? !picked : !relayListener || !relaySubnet.trim() || !relayPrefix.trim() || !relayRouter.trim())}>
         {busy ? '创建中…' : '开始'}
       </button>
       {#if oncancel}
@@ -250,8 +250,20 @@
   button.cancel { margin-top: 8px; color: var(--ink); background: transparent; border-color: var(--line); }
   .hint { margin: 14px 0 0; font-size: 12.5px; color: var(--muted); }
   .relay-hint { margin: -2px 0 14px; }
-  .lease-tip { margin: -8px 0 14px; font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .advanced { margin: 0 0 16px; }
+  .advanced summary { font-size: 12.5px; color: var(--muted); cursor: pointer; user-select: none; }
+  .advanced summary:hover { color: var(--ink); }
+  .adv-body { margin-top: 10px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 5px; }
+  .adv-body input { margin-bottom: 8px; }
+  .chips { display: flex; gap: 6px; margin-bottom: 8px; }
+  .chips .chip {
+    width: auto; padding: 3px 8px; font-size: 12px; color: var(--ink);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 4px;
+  }
+  .chips .chip:hover { border-color: var(--accent); color: var(--accent); }
+  .lease-tip { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
   .lease-tip.warn {
+    margin-top: 6px;
     padding: 7px 10px;
     color: var(--warn);
     background: var(--warn-bg);

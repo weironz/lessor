@@ -178,6 +178,16 @@ pub async fn sweeper(state: crate::state::AppState, occupied: Occupied, every: D
             for (ip, mac) in discovery::probe_occupied(&candidates, bind).await {
                 occupied.record(ip, mac);
             }
+
+            // 地址池高水位（>= 85%）时主动巡检并回收已确认离线的旧动态租约，
+            // 让默认 24 小时安全长租期在频繁换机的直连网段上也不会把池子占满。
+            let cap = scope.capacity();
+            let used = leased.map_or(0, |set| set.len() as u64);
+            if !scope.via_relay && cap > 0 && used.saturating_mul(100) >= cap.saturating_mul(85) {
+                let _ = state
+                    .reclaim_offline_leases(scope.id, Duration::from_millis(450))
+                    .await;
+            }
         }
     }
 }

@@ -275,11 +275,24 @@ pub fn vendor_class(msg: &Message) -> Option<String> {
     }
 }
 
-/// 客户端请求的租期，受作用域上限约束；请求 0 秒时回退到作用域默认租期。
-fn requested_lease_secs(msg: &Message, scope: &Scope) -> u32 {
+/// 纯固件 PXE（`PXEClient`）动态池分配的租期上限（10 分钟）。
+///
+/// 多网口服务器重启时常依次在多个网口发出 PXEClient 请求，拿到地址后仅拉取
+/// 几 MB 引导文件（或无引导目标即切换下一网口）。对无静态保留的动态 PXEClient
+/// 自动收敛到 10 分钟租期，既足够完成 TFTP 引导，又能避免长租期作用域下僵尸 PXE
+/// 租约长时间占池；HTTPClient / iPXE / initramfs / OS / 静态保留则使用完整作用域租期。
+const PXE_DYNAMIC_LEASE_CAP_SECS: u32 = 600;
+
+/// 计算本次应答实际下发的租期：受作用域上限与 PXE 动态短租期策略约束；请求 0 秒时回退默认上限。
+fn effective_lease_secs(msg: &Message, scope: &Scope, has_reservation: bool) -> u32 {
+    let cap = if !has_reservation && boot_client_of(msg) == BootClient::Pxe {
+        scope.lease_secs.min(PXE_DYNAMIC_LEASE_CAP_SECS)
+    } else {
+        scope.lease_secs
+    };
     match msg.opts().get(OptionCode::AddressLeaseTime) {
-        Some(DhcpOption::AddressLeaseTime(secs)) if *secs > 0 => (*secs).min(scope.lease_secs),
-        _ => scope.lease_secs,
+        Some(DhcpOption::AddressLeaseTime(secs)) if *secs > 0 => (*secs).min(cap),
+        _ => cap,
     }
 }
 
@@ -527,12 +540,11 @@ fn on_discover<S: LeaseStore + ?Sized>(
     client: &ClientId,
     ctx: RecvCtx,
 ) -> Outcome {
-    let lease_secs = requested_lease_secs(req, scope);
-
     // 挑地址的同时就占下来（短超时占位），防止并发的 DISCOVER 拿到同一个。
     // 客户端不跟进 REQUEST 的话，很快就会被回收。
     let mac = hardware_mac(req, client);
     let reservation = scope.reservation_for(client, mac);
+    let lease_secs = effective_lease_secs(req, scope, reservation.is_some());
     let hostname = hostname(req).or_else(|| reservation.and_then(|r| r.hostname.clone()));
     let vendor_class = vendor_class(req);
     let alloc = allocate(
@@ -631,7 +643,6 @@ fn on_request<S: LeaseStore + ?Sized>(
         return nak(scope.id, req, ctx.server_ip, "请求的地址不属于本子网");
     }
 
-    let lease_secs = requested_lease_secs(req, scope);
     // 续租要保留最初的分配时间，界面上才看得出这台机器跟了多久
     let existing = match store.try_get_by_client(scope.id, client) {
         Ok(lease) => lease,
@@ -655,6 +666,7 @@ fn on_request<S: LeaseStore + ?Sized>(
     };
 
     let reservation = scope.reservation_for(client, mac);
+    let lease_secs = effective_lease_secs(req, scope, reservation.is_some());
     // 续租报文常省略 Option 12 / 60；保留原有主机名和 vendor_class，避免租约元数据被清空。
     let hostname = hostname(req)
         .or_else(|| reservation.and_then(|r| r.hostname.clone()))

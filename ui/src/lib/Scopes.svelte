@@ -218,7 +218,7 @@
 
         {#if s.enabled && s.boot && s.leaseSecs < 1800}
           <p class="stale">
-            当前租期仅 {fmtDuration(s.leaseSecs)}。HTTP Boot / initramfs 阶段无后台续租进程，18+ GiB 大镜像并发拉取易中途过期，建议调至 3600 秒以上。
+            当前租期仅 {fmtDuration(s.leaseSecs)}，装机拉取大镜像阶段无后台续租可能中途过期，建议调至 1 小时以上（默认 24 小时）。
           </p>
         {/if}
 
@@ -287,8 +287,8 @@
               <label>租期（秒）<input bind:value={draft.leaseSecs} inputmode="numeric" spellcheck="false" /></label>
             </div>
             <div class="lease-presets">
-              <span class="muted">常用租期：</span>
-              {#each [[300, '5分'], [3600, '1时(推荐)'], [7200, '2时(大镜像)'], [14400, '4时']] as [secs, label] (secs)}
+              <span class="muted">快捷设置：</span>
+              {#each [[3600, '1时'], [86400, '24时(默认)']] as [secs, label] (secs)}
                 <button
                   type="button"
                   class="chip"
@@ -298,7 +298,7 @@
             </div>
             {#if Number(draft.leaseSecs) > 0 && Number(draft.leaseSecs) < 1800}
               <p class="hint warn-text">
-                提示：短于 30 分钟的租期在 18+ GiB 大镜像千兆并发装机（initramfs 无续租）时容易过期，建议 ≥ 3600 秒。
+                提示：短于 30 分钟的租期在无后台续租的装机阶段可能中途过期，建议 ≥ 3600 秒。
               </p>
             {/if}
             <label>

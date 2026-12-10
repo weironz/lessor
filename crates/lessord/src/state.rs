@@ -486,6 +486,8 @@ pub struct AppState {
     /// 按作用域隔离的防抖代际号：短时间内连续 ACK（如同一台 B200 的 BMC + HMC 同时拿地址）
     /// 合并成一轮探测，同时不同作用域之间互不取消。
     probe_gen: Arc<std::sync::Mutex<HashMap<ScopeId, u64>>>,
+    /// 地址池紧张/耗尽时自动探测并回收离线租约的冷却记录（按作用域限频，防止探测风暴）。
+    last_pool_reclaim: Arc<std::sync::Mutex<HashMap<ScopeId, tokio::time::Instant>>>,
     /// 是否在 ACK / 链路变化后自动发起单作用域快速在线探测。
     /// 默认关闭，保证单测与 `--no-probe` / `--observe` 下零主动发包。
     auto_probe: bool,
@@ -660,6 +662,7 @@ impl AppState {
             logs: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
             discovery_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
             probe_gen: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            last_pool_reclaim: Arc::new(std::sync::Mutex::new(HashMap::new())),
             auto_probe: false,
             capture: None,
             observe: false,
@@ -985,6 +988,12 @@ impl AppState {
                 self.schedule_scope_probe(scope_id, std::time::Duration::from_millis(800));
             }
         }
+        if matches!(outcome, Outcome::Drop(DropReason::PoolExhausted))
+            && let Some(scope_id) = matched_scope_id
+            && self.auto_probe
+        {
+            self.schedule_pool_reclaim(scope_id);
+        }
 
         let changed = !matches!(outcome, Outcome::Drop(_));
         self.emit(Event::Packet(ev));
@@ -1021,6 +1030,128 @@ impl AppState {
                 .probe_leases(Some(scope_id), std::time::Duration::from_millis(450))
                 .await;
         });
+    }
+
+    /// 地址池耗尽时触发一次限频的后台在线探测与离线动态租约回收。
+    ///
+    /// 仅在开启主动探测（非 `--no-probe` / `--observe`）且为直连作用域时执行；
+    /// 每次触发后对同一作用域冷却 15 秒，避免客户端重传 DISCOVER 引发探测风暴。
+    pub fn schedule_pool_reclaim(&self, scope_id: ScopeId) {
+        const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+        if !self.auto_probe || self.observe {
+            return;
+        }
+        let now_inst = tokio::time::Instant::now();
+        {
+            let mut last = self
+                .last_pool_reclaim
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last
+                .get(&scope_id)
+                .is_some_and(|prev| now_inst.saturating_duration_since(*prev) < COOLDOWN)
+            {
+                return;
+            }
+            last.insert(scope_id, now_inst);
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _ = state
+                .reclaim_offline_leases(scope_id, std::time::Duration::from_millis(450))
+                .await;
+        });
+    }
+
+    /// 探测直连作用域内的租约并回收已确认离线的动态租约。
+    ///
+    /// 保护边界：
+    /// - 仅针对直连（非 `via_relay`）作用域；
+    /// - 仅回收 `Bound` 状态的非静态保留租约（不动 `Declined` 隔离记录、不动静态保留）；
+    /// - 保留 120 秒宽限期（`last_seen` 在 2 分钟内的不回收，避免重启切换阶段误踢）；
+    /// - 仍在线的设备（含 initramfs 阶段下载大镜像）绝不回收。
+    pub async fn reclaim_offline_leases(
+        &self,
+        scope_id: ScopeId,
+        timeout: std::time::Duration,
+    ) -> usize {
+        const RECLAIM_GRACE_SECS: u64 = 120;
+        if self.observe {
+            return 0;
+        }
+        let is_direct = {
+            let g = self.inner.read().await;
+            g.server.scope(scope_id).is_some_and(|s| !s.via_relay)
+        };
+        if !is_direct {
+            return 0;
+        }
+        let _ = self.probe_leases(Some(scope_id), timeout).await;
+        self.reclaim_confirmed_offline_leases(scope_id, RECLAIM_GRACE_SECS)
+            .await
+    }
+
+    /// 根据当前 `lease_probes` 快照，回收指定直连作用域中已确认离线且超过宽限期的动态租约。
+    pub(crate) async fn reclaim_confirmed_offline_leases(
+        &self,
+        scope_id: ScopeId,
+        min_age_secs: u64,
+    ) -> usize {
+        let offline_ips: Vec<Ipv4Addr> = {
+            let probes = self.lease_probes.read().await;
+            probes
+                .iter()
+                .filter(|((sid, _), st)| *sid == scope_id && !st.online)
+                .map(|((_, ip), _)| *ip)
+                .collect()
+        };
+        if offline_ips.is_empty() {
+            return 0;
+        }
+
+        let current = now();
+        let mut evicted = Vec::new();
+        {
+            let mut g = self.inner.write().await;
+            let Some(scope) = g.server.scope(scope_id).cloned() else {
+                return 0;
+            };
+            if scope.via_relay {
+                return 0;
+            }
+            for ip in offline_ips {
+                if scope.is_reserved_ip(ip) {
+                    continue;
+                }
+                let Some(lease) = g.store.get_by_ip(scope_id, ip) else {
+                    continue;
+                };
+                if lease.state != lessor_core::LeaseState::Bound {
+                    continue;
+                }
+                if current.saturating_sub(lease.last_seen) < min_age_secs {
+                    continue;
+                }
+                if g.store.remove(scope_id, ip).is_some() {
+                    evicted.push(ip);
+                }
+            }
+        }
+
+        if !evicted.is_empty() {
+            let mut probes = self.lease_probes.write().await;
+            for ip in &evicted {
+                probes.remove(&(scope_id, *ip));
+            }
+            drop(probes);
+            tracing::info!(
+                %scope_id,
+                reclaimed = evicted.len(),
+                "地址池紧张，已自动回收确认离线的动态租约"
+            );
+            self.emit(Event::LeasesChanged);
+        }
+        evicted.len()
     }
 
     pub async fn leases(&self) -> Vec<Lease> {
@@ -2906,5 +3037,156 @@ mod tests {
             .dhcp_logs(None, None, Some(DHCP_LOG_CAPACITY + 50))
             .await;
         assert_eq!(capped.len(), DHCP_LOG_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn reclaim_confirmed_offline_leases_protects_online_recent_reserved_and_relay() {
+        let mut direct = lessor_core::Scope::new(1, "direct", Ipv4Addr::new(10, 50, 0, 0), 24);
+        direct.pools = vec![
+            lessor_core::Range::new(Ipv4Addr::new(10, 50, 0, 10), Ipv4Addr::new(10, 50, 0, 20))
+                .unwrap(),
+        ];
+        direct.reservations.push(lessor_core::Reservation {
+            client: lessor_core::ClientId::Mac(lessor_core::MacAddr([0, 0, 0, 0, 0, 13])),
+            ip: Ipv4Addr::new(10, 50, 0, 13),
+            hostname: None,
+            boot: None,
+        });
+        let mut relay = lessor_core::Scope::new(2, "relay", Ipv4Addr::new(10, 51, 0, 0), 24);
+        relay.via_relay = true;
+        relay.pools = vec![
+            lessor_core::Range::new(Ipv4Addr::new(10, 51, 0, 10), Ipv4Addr::new(10, 51, 0, 20))
+                .unwrap(),
+        ];
+
+        let state = AppState::new(Config {
+            listeners: vec![Listener {
+                server_ip: Ipv4Addr::new(10, 50, 0, 1),
+                iface: None,
+            }],
+            scopes: vec![direct, relay],
+            discovery: Default::default(),
+        });
+
+        let at = now();
+        let make_lease =
+            |sid: u32, ip: Ipv4Addr, id: u8, st: lessor_core::LeaseState, seen: u64| {
+                lessor_core::Lease {
+                    ip,
+                    client: lessor_core::ClientId::Mac(lessor_core::MacAddr([0, 0, 0, 0, 0, id])),
+                    mac: Some(lessor_core::MacAddr([0, 0, 0, 0, 0, id])),
+                    scope_id: ScopeId(sid),
+                    state: st,
+                    expires_at: at + 86400,
+                    hostname: None,
+                    vendor_class: None,
+                    created_at: seen,
+                    last_seen: seen,
+                }
+            };
+
+        {
+            let mut g = state.inner.write().await;
+            // .10: 已离线且超过 120s 宽限期 → 应被回收
+            g.store.insert(make_lease(
+                1,
+                Ipv4Addr::new(10, 50, 0, 10),
+                10,
+                lessor_core::LeaseState::Bound,
+                at.saturating_sub(300),
+            ));
+            // .11: 在线 → 绝不回收
+            g.store.insert(make_lease(
+                1,
+                Ipv4Addr::new(10, 50, 0, 11),
+                11,
+                lessor_core::LeaseState::Bound,
+                at.saturating_sub(300),
+            ));
+            // .12: 刚活跃（30s 前）→ 宽限期内不回收
+            g.store.insert(make_lease(
+                1,
+                Ipv4Addr::new(10, 50, 0, 12),
+                12,
+                lessor_core::LeaseState::Bound,
+                at.saturating_sub(30),
+            ));
+            // .13: 静态保留 → 不回收
+            g.store.insert(make_lease(
+                1,
+                Ipv4Addr::new(10, 50, 0, 13),
+                13,
+                lessor_core::LeaseState::Bound,
+                at.saturating_sub(300),
+            ));
+            // .14: Declined 隔离记录 → 不回收
+            g.store.insert(make_lease(
+                1,
+                Ipv4Addr::new(10, 50, 0, 14),
+                14,
+                lessor_core::LeaseState::Declined,
+                at.saturating_sub(300),
+            ));
+            // Scope 2 (relay) .10: 中继作用域不做离线回收
+            g.store.insert(make_lease(
+                2,
+                Ipv4Addr::new(10, 51, 0, 10),
+                20,
+                lessor_core::LeaseState::Bound,
+                at.saturating_sub(300),
+            ));
+        }
+
+        {
+            let mut probes = state.lease_probes.write().await;
+            let offline = LeaseReachability {
+                online: false,
+                is_bmc: false,
+                via: None,
+                port: None,
+                rtt_ms: None,
+                checked_at: at,
+            };
+            let online = LeaseReachability {
+                online: true,
+                is_bmc: false,
+                via: Some(discovery::ProbeMethod::Icmp),
+                port: None,
+                rtt_ms: Some(1),
+                checked_at: at,
+            };
+            probes.insert((ScopeId(1), Ipv4Addr::new(10, 50, 0, 10)), offline.clone());
+            probes.insert((ScopeId(1), Ipv4Addr::new(10, 50, 0, 11)), online);
+            probes.insert((ScopeId(1), Ipv4Addr::new(10, 50, 0, 12)), offline.clone());
+            probes.insert((ScopeId(1), Ipv4Addr::new(10, 50, 0, 13)), offline.clone());
+            probes.insert((ScopeId(1), Ipv4Addr::new(10, 50, 0, 14)), offline.clone());
+            probes.insert((ScopeId(2), Ipv4Addr::new(10, 51, 0, 10)), offline);
+        }
+
+        assert_eq!(
+            state
+                .reclaim_confirmed_offline_leases(ScopeId(1), 120)
+                .await,
+            1
+        );
+        assert_eq!(
+            state
+                .reclaim_confirmed_offline_leases(ScopeId(2), 120)
+                .await,
+            0
+        );
+
+        let remaining: std::collections::HashSet<(ScopeId, Ipv4Addr)> = state
+            .leases()
+            .await
+            .into_iter()
+            .map(|l| (l.scope_id, l.ip))
+            .collect();
+        assert!(!remaining.contains(&(ScopeId(1), Ipv4Addr::new(10, 50, 0, 10))));
+        assert!(remaining.contains(&(ScopeId(1), Ipv4Addr::new(10, 50, 0, 11))));
+        assert!(remaining.contains(&(ScopeId(1), Ipv4Addr::new(10, 50, 0, 12))));
+        assert!(remaining.contains(&(ScopeId(1), Ipv4Addr::new(10, 50, 0, 13))));
+        assert!(remaining.contains(&(ScopeId(1), Ipv4Addr::new(10, 50, 0, 14))));
+        assert!(remaining.contains(&(ScopeId(2), Ipv4Addr::new(10, 51, 0, 10))));
     }
 }

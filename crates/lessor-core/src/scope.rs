@@ -367,7 +367,7 @@ impl Scope {
             dns: Vec::new(),
             domain: None,
             via_relay: false,
-            lease_secs: 3600,
+            lease_secs: 86400,
             offer_secs: 30,
             decline_quarantine_secs: 3600,
             boot: None,

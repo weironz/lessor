@@ -56,8 +56,8 @@ struct Cli {
     #[arg(long, value_name = "IP")]
     dns: Vec<Ipv4Addr>,
 
-    /// 租期（秒）
-    #[arg(long, default_value_t = 3600, value_name = "秒")]
+    /// 租期（秒），默认 86400（24 小时）
+    #[arg(long, default_value_t = 86400, value_name = "秒")]
     lease_secs: u32,
 
     /// 静态保留，形如 MAC=IP 或 MAC=IP=主机名，可重复

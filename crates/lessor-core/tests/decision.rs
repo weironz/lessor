@@ -1634,3 +1634,82 @@ fn direct_client_moving_subnets_with_stale_ciaddr_gets_nak_on_receiving_scope() 
     assert_eq!(reply.scope_id, ScopeId(1));
     assert_eq!(msg_type(&reply.msg), MessageType::Nak);
 }
+
+#[test]
+fn dynamic_pxe_client_gets_short_lease_while_http_os_and_reserved_keep_full_lease() {
+    let mut s = lab_scope();
+    s.lease_secs = 86400;
+    s.reservations.push(Reservation {
+        client: ClientId::Mac(MacAddr(mac(9))),
+        ip: ip(50),
+        hostname: None,
+        boot: None,
+    });
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    // 1. 动态 PXEClient 限制在 600s（10 分钟）
+    let pxe_disc = pxe_req(MessageType::Discover, 1);
+    let pxe_off = handle(&c, &mut t, &pxe_disc, ctx(100))
+        .reply()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        opt_u32(&pxe_off.msg, OptionCode::AddressLeaseTime),
+        Some(600)
+    );
+    let mut pxe_r = pxe_req(MessageType::Request, 1);
+    pxe_r
+        .opts_mut()
+        .insert(DhcpOption::RequestedIpAddress(pxe_off.msg.yiaddr()));
+    pxe_r
+        .opts_mut()
+        .insert(DhcpOption::ServerIdentifier(SERVER));
+    let pxe_ack = handle(&c, &mut t, &pxe_r, ctx(101))
+        .reply()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        opt_u32(&pxe_ack.msg, OptionCode::AddressLeaseTime),
+        Some(600)
+    );
+    assert_eq!(
+        t.get_by_ip(SID, pxe_ack.msg.yiaddr()).unwrap().expires_at,
+        101 + 600
+    );
+
+    // 2. HTTPClient 保留完整 24h 租期，覆盖大镜像下载
+    let mut http_disc = req(MessageType::Discover, 2);
+    http_disc.opts_mut().insert(DhcpOption::ClassIdentifier(
+        b"HTTPClient:Arch:00016:UNDI:003001".to_vec(),
+    ));
+    let http_off = handle(&c, &mut t, &http_disc, ctx(102))
+        .reply()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        opt_u32(&http_off.msg, OptionCode::AddressLeaseTime),
+        Some(86400)
+    );
+
+    // 3. 普通 OS / initramfs 保留完整 24h 租期
+    let plain_off = handle(&c, &mut t, &req(MessageType::Discover, 3), ctx(103))
+        .reply()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        opt_u32(&plain_off.msg, OptionCode::AddressLeaseTime),
+        Some(86400)
+    );
+
+    // 4. 命中静态保留的 PXEClient 保留完整 24h 租期
+    let res_pxe_off = handle(&c, &mut t, &pxe_req(MessageType::Discover, 9), ctx(104))
+        .reply()
+        .unwrap()
+        .clone();
+    assert_eq!(res_pxe_off.msg.yiaddr(), ip(50));
+    assert_eq!(
+        opt_u32(&res_pxe_off.msg, OptionCode::AddressLeaseTime),
+        Some(86400)
+    );
+}
