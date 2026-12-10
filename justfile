@@ -173,9 +173,10 @@ ci:
 # 每个环节都可以单独执行；产物统一暂存在 release-dist/（已加入 .gitignore）。
 #
 # 签名控制（sign 参数）：
-#   - auto（默认）：若环境变量 TAURI_SIGNING_PRIVATE_KEY 已设置则签名并生成 latest.json，
-#                   否则产出未签名 NSIS 安装程序并跳过 .sig / latest.json；
-#   - require：强制要求已配置 TAURI_SIGNING_PRIVATE_KEY，缺失直接报错；
+#   - auto（默认）：优先读取环境变量 TAURI_SIGNING_PRIVATE_KEY，未设时自动加载本机
+#                   ~/.tauri/lessor.key（或 TAURI_SIGNING_PRIVATE_KEY_PATH）签名并生成
+#                   latest.json；均不存在时才跳过签名；
+#   - require：强制要求存在可用私钥（环境变量或本机 ~/.tauri/lessor.key），缺失直接报错；
 #   - off：显式跳过自动更新签名。
 [doc("本地一键发版（校验 → 构建 Windows/Linux/SBOM → 推镜像 → 推标签并发 GitHub Release）")]
 release sign="auto":

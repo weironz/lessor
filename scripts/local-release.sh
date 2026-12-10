@@ -57,7 +57,7 @@ cmd_check() {
 
 cmd_windows() {
     local sign="${1:-auto}"
-    local v do_sign attempt delay setup setup_name sig repo pub_date
+    local v do_sign attempt delay setup setup_name sig repo pub_date default_key_file
     v="$(read_version)"
     mkdir -p "${DIST_DIR}"
 
@@ -75,11 +75,18 @@ cmd_windows() {
     (cd "${DIST_DIR}/win-cli" && 7z a -y "../lessor-${v}-x86_64-windows.zip" lessord.exe lessor-netcfg.exe lessorctl.exe >/dev/null)
     rm -rf "${DIST_DIR}/win-cli"
 
+    default_key_file="${TAURI_SIGNING_PRIVATE_KEY_PATH:-${HOME}/.tauri/lessor.key}"
+    if [ "${sign}" != "off" ] && [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -f "${default_key_file}" ]; then
+        export TAURI_SIGNING_PRIVATE_KEY="$(cat "${default_key_file}")"
+        export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+        echo "==> 已自动加载本机签名私钥：${default_key_file}"
+    fi
+
     do_sign=0
     case "${sign}" in
         require)
             if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-                echo "错误：缺少 TAURI_SIGNING_PRIVATE_KEY（sign=require），见 docs/desktop-update.md" >&2
+                echo "错误：缺少 TAURI_SIGNING_PRIVATE_KEY（且未找到 ${default_key_file}），见 docs/desktop-update.md" >&2
                 exit 1
             fi
             do_sign=1
@@ -88,7 +95,7 @@ cmd_windows() {
             if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
                 do_sign=1
             else
-                echo "==> 警告：未检测到 TAURI_SIGNING_PRIVATE_KEY，构建未签名 NSIS 安装程序（跳过 .sig 与 latest.json）"
+                echo "==> 警告：未检测到 TAURI_SIGNING_PRIVATE_KEY 或 ${default_key_file}，构建未签名 NSIS 安装程序（跳过 .sig 与 latest.json）"
             fi
             ;;
         off)

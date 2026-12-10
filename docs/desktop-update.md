@@ -55,6 +55,15 @@ cd ui && bunx tauri signer generate -w ~/.tauri/lessor.key
 公钥是**编译进桌面端**的 —— 也就是说换密钥对之后，只有装了新版本的用户才
 认新签名。所以这件事最好一次做对。
 
+### 4. 本地发版自动签名（`just release`）
+
+本地通过 `just release` 发版时，`scripts/local-release.sh` 会按以下顺序查找私钥：
+
+1. 环境变量 `TAURI_SIGNING_PRIVATE_KEY`（及可选密码 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）；
+2. 本机私钥文件 `$TAURI_SIGNING_PRIVATE_KEY_PATH`，默认 `~/.tauri/lessor.key`。
+
+因此只要私钥留在 `~/.tauri/lessor.key`（无密码），每次直接跑 `just release` 就会自动签名并生成 `latest.json`，无需手工导出环境变量。换发版机时备份并拷贝 `~/.tauri/lessor.key` 即可。
+
 ## 发一版之后会多出什么
 
 Release 里除了原来那些，会多两个文件：

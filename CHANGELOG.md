@@ -8,6 +8,17 @@
 
 ## [Unreleased]
 
+## [0.0.13] - 2026-12-10
+
+恢复桌面端应用内自动更新签名与 `latest.json` 清单发布。
+
+**升级说明**：本版本轮换了 Tauri 更新签名密钥对（新公钥已内置到桌面端）。`v0.0.12` 及更早的桌面端请先手工下载安装一次 `lessor_0.0.13_x64-setup.exe`，从 `v0.0.13` 起后续版本均可在「关于 → 检查更新」中一键在线升级。
+
+### Changed
+
+- **轮换桌面端自动更新签名密钥**：更新 `ui/src-tauri/tauri.conf.json` 内置公钥，并同步发布签名文件（`.exe.sig`）与 `latest.json`。
+- **本地发版自动加载本机签名私钥**：`scripts/local-release.sh` 与 `just release` 在未显式设置 `TAURI_SIGNING_PRIVATE_KEY` 时自动读取本机 `~/.tauri/lessor.key`（或 `TAURI_SIGNING_PRIVATE_KEY_PATH`），本地发版自动完成更新包签名。
+
 ## [0.0.12] - 2026-12-10
 
 面向 NVIDIA HGX B200 / ZeroRack 裸金属装机场景的集中增强与全仓稳定性加固。
@@ -382,7 +393,8 @@ lessord --install-service --config /var/lib/lessord/lessor.json ...
   （`registry.cn-shenzhen.aliyuncs.com/willspace/lessord`）镜像；
   NSIS 桌面安装程序；Linux / Windows 命令行压缩包
 
-[Unreleased]: https://github.com/weironz/lessor/compare/v0.0.12...HEAD
+[Unreleased]: https://github.com/weironz/lessor/compare/v0.0.13...HEAD
+[0.0.13]: https://github.com/weironz/lessor/compare/v0.0.12...v0.0.13
 [0.0.12]: https://github.com/weironz/lessor/compare/v0.0.11...v0.0.12
 [0.0.11]: https://github.com/weironz/lessor/compare/v0.0.10...v0.0.11
 [0.0.10]: https://github.com/weironz/lessor/compare/v0.0.9...v0.0.10
