@@ -4,7 +4,7 @@
 
 # 前端
 node_modules/
-dist/
+/ui/dist/
 .vite/
 
 # Tauri

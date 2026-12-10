@@ -1,4 +1,4 @@
-# 每次推送都跑的检查。发布流水线在 release.yml。
+# 手动触发（workflow_dispatch）的检查流水线。发布流水线在 release.yml。
 #
 # 构建顺序是硬性的：ui/dist 是 lessord 的编译期依赖（rust-embed 编译期
 # 就要读它），所以必须先 bun build 再碰任何 cargo 命令 —— 包括 clippy。
@@ -40,12 +40,23 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            ui/src-tauri
 
       - name: 格式
         run: cargo fmt --all --check
 
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 桌面壳 clippy（Windows）
+        if: matrix.os == 'windows-latest'
+        working-directory: ui/src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy -- -D warnings
 
       - name: 测试
         run: cargo test --workspace

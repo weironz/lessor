@@ -1,4 +1,4 @@
-# cargo-deny 的策略。CI 每次推送都跑（.github/workflows/ci.yml）。
+# cargo-deny 的策略。由手动触发的 CI 流水线执行（.github/workflows/ci.yml）。
 #
 # 为什么要有这个：lessor 是要装到客户机器上跑的东西，依赖树里混进一个
 # 已知漏洞、或者一个协议不兼容的库，事后才发现的代价比现在拦住高得多。

@@ -1,4 +1,4 @@
-# 发布流水线，由 v* 标签触发。
+# 发布流水线（手动 workflow_dispatch 触发，请在对应的 v* 标签 ref 上执行）。
 #
 # 产物：
 #   - lessord 镜像（前后端一体，界面在二进制里；另带 lessor-netcfg）
