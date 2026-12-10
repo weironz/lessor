@@ -147,7 +147,7 @@ cmd_windows() {
   }
 }
 JSON
-        python -c "import json; d=json.load(open('${DIST_DIR}/latest.json', encoding='utf-8')); assert d['platforms']['windows-x86_64']['signature'], '签名为空'; print('latest.json ok, version=', d['version'])"
+        python -c "import json; d=json.load(open('release-dist/latest.json', encoding='utf-8')); assert d['platforms']['windows-x86_64']['signature'], '签名为空'; print('latest.json ok, version=', d['version'])"
     fi
     ls -lh "${DIST_DIR}"
 }
@@ -206,7 +206,7 @@ cmd_sbom() {
     test -s "${out}"
     grep -q '"name": *"tokio"' "${out}" || { echo "错误：SBOM 里没有 Rust 依赖" >&2; exit 1; }
     grep -q '"name": *"svelte"' "${out}" || { echo "错误：SBOM 里没有前端依赖" >&2; exit 1; }
-    pkg_count="$(python -c "import json; print(len(json.load(open('${out}', encoding='utf-8')).get('packages', [])))" 2>/dev/null || grep -c '"SPDXID": *"SPDXRef-Package' "${out}")"
+    pkg_count="$(python -c "import json; print(len(json.load(open('release-dist/lessor-v${v}.spdx.json', encoding='utf-8')).get('packages', [])))" 2>/dev/null || grep -c '"SPDXID": *"SPDXRef-Package' "${out}")"
     echo "==> SBOM 校验通过，包数：${pkg_count}"
 }
 
