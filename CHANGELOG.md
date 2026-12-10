@@ -8,6 +8,19 @@
 
 ## [Unreleased]
 
+## [0.0.14] - 2026-12-10
+
+智能租期管理与界面减负：默认 24 小时安全长租期 + PXE 动态短租期自适应 + 地址池紧张自动回收离线租约。
+
+### Added
+
+- **地址池高水位 / 耗尽自动回收离线租约**：直连作用域地址池水位 ≥ 85%（后台巡检）或发生 `PoolExhausted`（15 秒作用域冷却，不阻塞握手）时，自动并发探测并回收确认已离线的动态租约；严格保护在线设备（含 initramfs 下载镜像节点）、静态保留、`Declined` 隔离记录、中继作用域及 120 秒宽限期内租约，并遵守 `--no-probe` / `--observe`。
+- **动态 `PXEClient` 短租期自适应**：无静态保留的动态 `PXEClient` 自动收敛为最高 10 分钟（`600` 秒）租期，避免多网口固件遍历长期占池；`HTTPClient` / `iPXE` / `initramfs` / 正式 OS 与静态保留仍使用完整作用域租期。
+
+### Changed
+
+- **默认租期统一为 24 小时并精简界面**：作用域默认租期（`Scope::new`、CLI `--lease-secs` 与前端表单）提升为 `86400` 秒；新建作用域页去掉 7 档场景下拉，将租期收入折叠的「高级选项」；编辑页快捷租期精简为 `1时` / `24时(默认)`。
+
 ## [0.0.13] - 2026-12-10
 
 恢复桌面端应用内自动更新签名与 `latest.json` 清单发布。
@@ -393,7 +406,8 @@ lessord --install-service --config /var/lib/lessord/lessor.json ...
   （`registry.cn-shenzhen.aliyuncs.com/willspace/lessord`）镜像；
   NSIS 桌面安装程序；Linux / Windows 命令行压缩包
 
-[Unreleased]: https://github.com/weironz/lessor/compare/v0.0.13...HEAD
+[Unreleased]: https://github.com/weironz/lessor/compare/v0.0.14...HEAD
+[0.0.14]: https://github.com/weironz/lessor/compare/v0.0.13...v0.0.14
 [0.0.13]: https://github.com/weironz/lessor/compare/v0.0.12...v0.0.13
 [0.0.12]: https://github.com/weironz/lessor/compare/v0.0.11...v0.0.12
 [0.0.11]: https://github.com/weironz/lessor/compare/v0.0.10...v0.0.11
