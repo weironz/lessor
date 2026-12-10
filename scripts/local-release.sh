@@ -199,7 +199,8 @@ cmd_sbom() {
     test -s "${out}"
     grep -q '"name": *"tokio"' "${out}" || { echo "错误：SBOM 里没有 Rust 依赖" >&2; exit 1; }
     grep -q '"name": *"svelte"' "${out}" || { echo "错误：SBOM 里没有前端依赖" >&2; exit 1; }
-    echo "==> SBOM 校验通过，包数：$(grep -c '"SPDXID": *"SPDXRef-Package' "${out}")"
+    pkg_count="$(python -c "import json; print(len(json.load(open('${out}', encoding='utf-8')).get('packages', [])))" 2>/dev/null || grep -c '"SPDXID": *"SPDXRef-Package' "${out}")"
+    echo "==> SBOM 校验通过，包数：${pkg_count}"
 }
 
 cmd_docker() {
@@ -219,17 +220,26 @@ cmd_docker() {
     img_hub="${hub_user}/lessord"
     img_acr="${acr_registry}/${acr_namespace}/lessord"
 
-    echo "==> [Docker] 构建镜像 (${img_hub}:${v}, ${img_acr}:${v})"
-    docker build --platform linux/amd64 -f docker/Dockerfile.dist \
-        -t "${img_hub}:${v}" -t "${img_hub}:latest" \
-        -t "${img_acr}:${v}" -t "${img_acr}:latest" \
-        docker/
-
-    echo "==> [Docker] 推送镜像到 Docker Hub 与阿里云 ACR"
-    docker push "${img_hub}:${v}"
-    docker push "${img_hub}:latest"
-    docker push "${img_acr}:${v}"
-    docker push "${img_acr}:latest"
+    echo "==> [Docker] 构建并推送镜像到 Docker Hub 与阿里云 ACR (${img_hub}:${v}, ${img_acr}:${v})"
+    # 使用 buildx --push 并关闭 provenance/sbom：避免 OCI attestation index 兼容问题，
+    # 且 BuildKit 直接分块推送比 Docker Desktop containerd 单次 PUT 更抗网络抖动。
+    local target_img attempt
+    for target_img in "${img_hub}" "${img_acr}"; do
+        for attempt in 1 2 3; do
+            if docker buildx build --provenance=false --sbom=false --platform linux/amd64 \
+                -f docker/Dockerfile.dist \
+                -t "${target_img}:${v}" -t "${target_img}:latest" \
+                --push docker/; then
+                break
+            fi
+            if [ "${attempt}" = "3" ]; then
+                echo "错误：推送镜像 ${target_img}:${v} 连续 3 次失败" >&2
+                exit 1
+            fi
+            echo "==> 推送 ${target_img}:${v} 第 ${attempt} 次失败，10s 后重试"
+            sleep 10
+        done
+    done
 }
 
 cmd_publish() {
