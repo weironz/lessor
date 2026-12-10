@@ -18,8 +18,16 @@
 
   function bootOverrideLabel(boot) {
     if (!boot) return null
-    if (boot.disabled) return { label: '禁网启', warn: true, title: '已显式禁用网启选项下发' }
     const target = boot.httpUrl ?? boot.ipxeUrl ?? boot.filename ?? boot.nextServer ?? boot.serverName
+    if (boot.disabled) {
+      return {
+        label: '禁网启',
+        warn: true,
+        title: target
+          ? `已显式禁用网启选项下发（恢复后保留：${target}）`
+          : '已显式禁用网启选项下发',
+      }
+    }
     if (!target) return null
     return {
       label: boot.httpUrl ? '自定义URL' : '自定义引导',
@@ -84,7 +92,18 @@
     busy = true
     err = null
     try {
-      const nextBoot = item.boot?.disabled ? null : { disabled: true }
+      const prev = item.boot ?? {}
+      const nextDisabled = !prev.disabled
+      // 仅翻转 disabled 标志，保留原先配置好的 httpUrl / ipxeUrl / filename 等单机覆写字段
+      const candidate = { ...prev, disabled: nextDisabled }
+      const hasOther = Boolean(
+        candidate.httpUrl ||
+          candidate.ipxeUrl ||
+          candidate.filename ||
+          candidate.nextServer ||
+          candidate.serverName,
+      )
+      const nextBoot = nextDisabled || hasOther ? candidate : null
       await patchReservation(scope.id, item.client, { boot: nextBoot })
       await refreshList()
       onchange?.()
@@ -135,7 +154,9 @@
               class="ghost small"
               disabled={busy}
               onclick={() => toggleBoot(item)}
-              title={item.boot?.disabled ? '恢复继承作用域网启配置' : '显式禁用该 MAC 网启选项下发'}
+              title={item.boot?.disabled
+                ? '恢复网启（保留已配单机覆盖或继承作用域配置）'
+                : '显式禁用该 MAC 网启选项下发（保留原自定义引导参数）'}
             >{item.boot?.disabled ? '恢复网启' : '禁网启'}</button>
             <button
               type="button"

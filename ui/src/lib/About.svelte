@@ -1,5 +1,5 @@
 <script>
-  import { inDesktop, checkUpdate, installUpdate } from './desktop.js'
+  import { inDesktop, canAutoUpdate, checkUpdate, installUpdate } from './desktop.js'
 
   let { version = '', onclose } = $props()
 
@@ -11,6 +11,7 @@
   let note = $state(null)
 
   const desktop = inDesktop()
+  const autoUpdate = canAutoUpdate()
 
   // 更新插件的报错是英文的、面向开发者的。现场看到"Could not fetch a valid
   // release JSON from the remote"只会一头雾水 —— 那句话对应的其实是几种
@@ -92,7 +93,7 @@
     跨平台 DHCP 服务器。界面已打进 <code>lessord</code> 二进制，一个文件即可运行。
   </p>
 
-  {#if desktop}
+  {#if autoUpdate}
     <div class="upd">
       {#if phase === 'idle' || phase === 'latest'}
         <button onclick={check}>检查更新</button>
@@ -131,6 +132,10 @@
 
       {#if error}<p class="err small">{error}</p>{/if}
     </div>
+  {:else if desktop}
+    <p class="muted small">
+      当前通过远程地址（LESSOR_URL）连接外部服务。为安全起见，应用内自动更新仅在连接本机回环地址时可用。
+    </p>
   {:else}
     <p class="muted small">
       自动更新只在桌面端可用。这里是浏览器，请按你部署 lessord 的方式升级。

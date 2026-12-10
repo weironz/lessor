@@ -1,6 +1,16 @@
 <script>
   import { onMount } from 'svelte'
-  import { connectEvents, getLeases, getLogs, getState, fmtDuration } from './lib/api.js'
+  import {
+    clearAuthToken,
+    connectEvents,
+    fmtDuration,
+    getAuthToken,
+    getLeases,
+    getLogs,
+    getState,
+    setAuthToken,
+    setUnauthorizedHandler,
+  } from './lib/api.js'
   import Scopes from './lib/Scopes.svelte'
   import Leases from './lib/Leases.svelte'
   import Events from './lib/Events.svelte'
@@ -11,6 +21,9 @@
 
   let tab = $state('scopes')
   let showAbout = $state(false)
+  let showTokenModal = $state(false)
+  let tokenInput = $state('')
+  let hasToken = $state(Boolean(getAuthToken()))
   let status = $state('connecting')
   let state = $state(null)
   let leases = $state([])
@@ -77,7 +90,32 @@
     tab = 'discover'
   }
 
+  function openTokenModal() {
+    tokenInput = getAuthToken()
+    showTokenModal = true
+  }
+
+  function saveToken(e) {
+    e.preventDefault()
+    setAuthToken(tokenInput)
+    hasToken = Boolean(getAuthToken())
+    showTokenModal = false
+    error = null
+    void refresh()
+  }
+
+  function removeToken() {
+    clearAuthToken()
+    tokenInput = ''
+    hasToken = false
+    showTokenModal = false
+  }
+
   onMount(() => {
+    setUnauthorizedHandler(() => {
+      tokenInput = getAuthToken()
+      showTokenModal = true
+    })
     refresh()
     getLogs({ limit: 100 })
       .then((entries) => {
@@ -133,6 +171,7 @@
       },
     })
     return () => {
+      setUnauthorizedHandler(null)
       clearInterval(tick)
       stop()
     }
@@ -164,6 +203,20 @@
     {#if state}
       <span class="muted">已运行 {fmtDuration(state.uptimeSecs)}</span>
     {/if}
+    {#if state?.observing}
+      <span class="pill warn" title="只看不答模式：收包并记录，但不会向网络发送任何 DHCP 应答或主动探测">只看不答</span>
+    {/if}
+    {#if state?.authRequired}
+      <button
+        type="button"
+        class="token-btn"
+        class:configured={hasToken}
+        onclick={openTokenModal}
+        title="服务端已启用 --token 写操作鉴权，点击配置访问令牌（仅保存在当前会话）"
+      >
+        {hasToken ? '已配令牌' : '输入令牌'}
+      </button>
+    {/if}
     <span class="pill {status === 'online' ? 'ok' : 'danger'}">{statusLabel}</span>
   </div>
 </header>
@@ -172,11 +225,58 @@
   <About version={state?.version ?? ''} onclose={() => (showAbout = false)} />
 {/if}
 
+{#if showTokenModal}
+  <div
+    class="scrim"
+    role="button"
+    tabindex="0"
+    aria-label="关闭令牌弹窗"
+    onclick={() => (showTokenModal = false)}
+    onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (showTokenModal = false)}
+  ></div>
+  <div class="token-modal" role="dialog" aria-label="配置管理接口令牌">
+    <h2>管理接口访问令牌</h2>
+    <p class="muted small">
+      服务端启用了 <code>--token</code>，写操作需要附带 <code>Authorization: Bearer &lt;token&gt;</code>。令牌仅保存在当前浏览器标签页会话（<code>sessionStorage</code>）中。
+    </p>
+    <form onsubmit={saveToken}>
+      <input
+        type="password"
+        bind:value={tokenInput}
+        placeholder="输入 lessord 启动时配置的令牌"
+        autocomplete="off"
+        aria-label="访问令牌"
+      />
+      <div class="token-acts">
+        <button type="submit" class="primary">保存</button>
+        {#if hasToken}
+          <button type="button" class="danger" onclick={removeToken}>清除令牌</button>
+        {/if}
+        <button type="button" onclick={() => (showTokenModal = false)}>取消</button>
+      </div>
+    </form>
+  </div>
+{/if}
+
 {#if error}
   <p class="err">接口出错：{error}</p>
 {/if}
 
-{#if needsSetup}
+{#if state?.quietNote}
+  <div class="quiet">
+    <p class="quiet-msg">{state.quietNote}</p>
+    {#if state.quietHint}
+      <details>
+        <summary>查看排查顺序</summary>
+        <pre class="quiet-hint">{state.quietHint}</pre>
+      </details>
+    {/if}
+  </div>
+{/if}
+
+{#if state === null && !error}
+  <div class="loading">正在连接 lessord…</div>
+{:else if needsSetup}
   <NewScope oncreated={beginDiscovery} />
 {:else}
 <nav>
@@ -201,7 +301,7 @@
       oncreated={beginDiscovery}
     />
   {:else if tab === 'leases'}
-    <Leases {leases} onchange={refresh} />
+    <Leases {leases} observing={state?.observing ?? false} onchange={refresh} />
   {:else if tab === 'events'}
     <Events {packets} onclear={() => (packets = [])} />
   {:else if tab === 'settings'}
@@ -302,5 +402,99 @@
   .count.online {
     background: var(--ok-bg);
     color: var(--ok);
+  }
+  .token-btn {
+    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--warn);
+    background: var(--warn-bg);
+    color: var(--warn);
+    cursor: pointer;
+  }
+  .token-btn.configured {
+    border-color: var(--line);
+    background: var(--panel-2);
+    color: var(--ink-2);
+  }
+  .quiet {
+    padding: 10px 20px;
+    background: var(--warn-bg);
+    color: var(--warn);
+    border-bottom: 1px solid var(--warn);
+    font-size: 13px;
+  }
+  .quiet-msg {
+    margin: 0;
+  }
+  .quiet details {
+    margin-top: 6px;
+  }
+  .quiet summary {
+    cursor: pointer;
+    font-size: 12px;
+    user-select: none;
+  }
+  .quiet-hint {
+    margin: 6px 0 0;
+    padding: 8px 10px;
+    background: var(--panel);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    overflow-x: auto;
+  }
+  .loading {
+    padding: 48px 20px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .scrim {
+    position: fixed;
+    inset: 0;
+    background: rgb(0 0 0 / 0.35);
+    z-index: 20;
+  }
+  .token-modal {
+    position: fixed;
+    z-index: 21;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: min(420px, calc(100vw - 32px));
+    padding: 18px 20px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 12px 40px rgb(0 0 0 / 0.25);
+  }
+  .token-modal h2 {
+    margin: 0 0 8px;
+    font-size: 16px;
+  }
+  .token-modal .small {
+    margin: 0 0 12px;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .token-modal input {
+    width: 100%;
+    padding: 7px 10px;
+    margin-bottom: 12px;
+    font: inherit;
+    font-size: 13px;
+    color: var(--ink);
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  .token-acts {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
   }
 </style>

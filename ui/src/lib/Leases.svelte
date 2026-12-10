@@ -9,7 +9,8 @@
     revokeLease,
   } from './api.js'
 
-  let { leases = [], onchange } = $props()
+  let { leases = [], observing = false, onchange } = $props()
+  const AUTO_PROBE_STALE_SECS = 30
   let busy = $state(null)
   let probing = $state(false)
   let clearing = $state(false)
@@ -52,8 +53,18 @@
     onlineOnly ? sortedLeases.filter((l) => l.reachability?.online === true) : sortedLeases,
   )
 
+  function needsAutoProbe() {
+    if (observing || leases.length === 0) return false
+    const now = Math.floor(Date.now() / 1000)
+    return leases.some((l) => {
+      if (l.state === 'free' || l.state === 'declined') return false
+      const checkedAt = l.reachability?.checkedAt
+      return !checkedAt || now - checkedAt >= AUTO_PROBE_STALE_SECS
+    })
+  }
+
   async function runProbe() {
-    if (probing || leases.length === 0) return
+    if (observing || probing || leases.length === 0) return
     probing = true
     err = null
     try {
@@ -151,8 +162,8 @@
   }
 
   onMount(() => {
-    // 打开租约页自动快速探测一次，几百毫秒内标出此刻连在网线另一头的机器。
-    if (leases.length > 0) void runProbe()
+    // 仅当存在未探测或探测结果已超过 30 秒的活跃租约时自动探测，避免频繁切 Tab 重复全网发包。
+    if (needsAutoProbe()) void runProbe()
     const timer = setInterval(() => {
       nowSec = Math.floor(Date.now() / 1000)
     }, 5_000)
@@ -184,7 +195,12 @@
         <input type="checkbox" bind:checked={onlineOnly} />
         仅看在线
       </label>
-      <button class="primary" disabled={probing || clearing} onclick={runProbe}>
+      <button
+        class="primary"
+        disabled={observing || probing || clearing}
+        title={observing ? '只看不答模式下禁止主动探测' : '并发检测所有租约当前是否在线'}
+        onclick={runProbe}
+      >
         {probing ? '检测中…' : '检测在线'}
       </button>
       {#if offlineCount > 0}

@@ -12,12 +12,22 @@ export const inDesktop = () =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 /**
+ * 当前页面来源是否被 updater capability 授权（仅本机回环地址）。
+ * 当通过远程 LESSOR_URL 连接其他主机时，Tauri ACL 刻意拒绝 IPC 调用，
+ * 界面应据此隐藏更新按钮而非触发未授权报错。
+ */
+export const canAutoUpdate = () =>
+  inDesktop() &&
+  window.location.protocol === 'http:' &&
+  (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')
+
+/**
  * 问一下有没有新版本。
  *
- * 返回 `null` 表示已经是最新，或者根本不在桌面壳里。
+ * 返回 `null` 表示已经是最新，或者根本不在桌面壳里 / 未连本机回环。
  */
 export async function checkUpdate() {
-  if (!inDesktop()) return null
+  if (!canAutoUpdate()) return null
   const { check } = await import('@tauri-apps/plugin-updater')
   return check()
 }

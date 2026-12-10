@@ -1,12 +1,55 @@
 // 后端接口。开发时由 Vite 转发到本地的 lessord，
 // 打包后前端由 lessord 自己提供，同源，不需要配置地址。
 
+const TOKEN_STORAGE_KEY = 'lessor_api_token'
+let cachedToken = null
+let unauthorizedHandler = null
+
+export function getAuthToken() {
+  if (cachedToken !== null) return cachedToken
+  try {
+    cachedToken = sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? ''
+  } catch {
+    cachedToken = ''
+  }
+  return cachedToken
+}
+
+export function setAuthToken(token) {
+  cachedToken = (token ?? '').trim()
+  try {
+    if (cachedToken) sessionStorage.setItem(TOKEN_STORAGE_KEY, cachedToken)
+    else sessionStorage.removeItem(TOKEN_STORAGE_KEY)
+  } catch {
+    // 隐私模式或受限环境仅保留在内存
+  }
+}
+
+export function clearAuthToken() {
+  setAuthToken('')
+}
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = fn
+}
+
 async function json(path, init) {
+  const headers = { ...(init?.headers ?? {}) }
+  if (init?.body !== undefined && !('content-type' in headers) && !('Content-Type' in headers)) {
+    headers['content-type'] = 'application/json'
+  }
+  const token = getAuthToken()
+  if (token && !('authorization' in headers) && !('Authorization' in headers)) {
+    headers.authorization = `Bearer ${token}`
+  }
   const res = await fetch(path, {
-    headers: { 'content-type': 'application/json' },
     ...init,
+    headers,
   })
   if (!res.ok) {
+    if (res.status === 401) {
+      unauthorizedHandler?.()
+    }
     let detail = ''
     const text = await res.text().catch(() => '')
     if (text) {

@@ -16,6 +16,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -32,22 +33,69 @@ const DEFAULT_URL: &str = "http://127.0.0.1:8080";
 /// 留下一个没人管的 DHCP 服务器比没有服务更糟。
 struct LocalServer(Mutex<Option<Child>>);
 
-/// 探一下服务在不在。
+/// 探一下目标地址上跑的是不是真 lessord。
 ///
-/// 不用 HTTP 请求是为了不引入 HTTP 客户端依赖 —— 这里只需要知道
-/// "端口有没有人听"，TCP 连一下就够了。
+/// 只做 TCP 建连容易在 8080 被其他本地服务占用时误 attach；这里发一个最简
+/// HTTP `GET /api/state` 校验 200 状态码与 lessord JSON 特征字段，仍不引入额外 HTTP 客户端依赖。
 fn is_up(url: &str) -> bool {
-    let Some(hostport) = url.split("://").nth(1) else {
+    let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
-    let hostport = hostport.split('/').next().unwrap_or(hostport);
-    let addrs: Vec<SocketAddr> = match std::net::ToSocketAddrs::to_socket_addrs(&hostport) {
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    if hostport.is_empty() {
+        return false;
+    }
+    let connect_target = if hostport.starts_with('[') {
+        if hostport.contains("]:") {
+            hostport.to_owned()
+        } else {
+            format!("{hostport}:80")
+        }
+    } else if hostport.contains(':') {
+        hostport.to_owned()
+    } else {
+        format!("{hostport}:80")
+    };
+    let addrs: Vec<SocketAddr> = match std::net::ToSocketAddrs::to_socket_addrs(&connect_target) {
         Ok(it) => it.collect(),
         Err(_) => return false,
     };
-    addrs
-        .iter()
-        .any(|a| TcpStream::connect_timeout(a, Duration::from_millis(400)).is_ok())
+    for addr in addrs {
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let req =
+            format!("GET /api/state HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(req.as_bytes()).is_err() {
+            continue;
+        }
+        let mut resp = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 1024];
+        while resp.len() < 4096 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => resp.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&resp);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let is_200 = head
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("HTTP/1.1 200") || l.starts_with("HTTP/1.0 200"));
+        if is_200 && body.contains("\"version\"") && body.contains("\"scopes\"") {
+            return true;
+        }
+    }
+    false
 }
 
 /// 随包自带的 lessord 在哪。
@@ -263,7 +311,7 @@ fn main() {
             //
             // 用户显式用 LESSOR_URL 指了地址时一律不代劳 —— 那是别人的服务，
             // 起不起得来都不该由我们兜；连不上就让界面自己报错。
-            let target = if is_up(&url) || configured.is_some() {
+            let target = if configured.is_some() || is_up(&url) {
                 url
             } else {
                 let state = app.state::<LocalServer>();
@@ -301,4 +349,38 @@ fn main() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_mock_http(response: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn is_up_accepts_lessord_state_and_rejects_foreign_http_service() {
+        let good = spawn_mock_http(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"version\":\"0.0.11\",\"scopes\":[]}",
+        );
+        assert!(is_up(&good));
+
+        let foreign = spawn_mock_http(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>Other app on 8080</body></html>",
+        );
+        assert!(!is_up(&foreign));
+
+        let not_found = spawn_mock_http("HTTP/1.1 404 Not Found\r\n\r\nnot found");
+        assert!(!is_up(&not_found));
+    }
 }
