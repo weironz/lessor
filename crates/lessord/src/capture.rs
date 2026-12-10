@@ -195,20 +195,44 @@ pub fn replay(path: &Path, scopes: Vec<lessor_core::Scope>) -> Result<Vec<(usize
 mod tests {
     use super::*;
 
-    /// 一个本次测试专属的临时文件路径。
+    struct TempCapture(std::path::PathBuf);
+
+    impl std::ops::Deref for TempCapture {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for TempCapture {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// 一个本次测试专属的临时文件路径，退出时自动清理。
     ///
-    /// 不引 tempfile：进程号加一个计数器就够唯一了，
-    /// 为三个测试拖一棵依赖树不划算。
-    fn temp_path() -> std::path::PathBuf {
+    /// Windows 会积极复用短生命周期进程号，仅靠 `pid + 计数器` 会在多轮测试间撞名，
+    /// 叠加时间戳并在建目录前清理旧目录，保证测试完全隔离。
+    fn temp_path() -> TempCapture {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "lessor-capture-{}-{}",
+            "lessor-capture-{}-{}-{}",
             std::process::id(),
+            nanos,
             N.fetch_add(1, Ordering::Relaxed)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
-        dir.join("c.jsonl")
+        TempCapture(dir.join("c.jsonl"))
     }
 
     /// 一个最小但合法的 DISCOVER。
