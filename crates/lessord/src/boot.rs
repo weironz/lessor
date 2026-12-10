@@ -12,15 +12,21 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use futures_core::Stream;
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{info, warn};
 
 /// `--boot-dir` 这一组服务的启动参数。
@@ -163,20 +169,86 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
-async fn serve_file(State(st): State<HttpState>, uri: Uri) -> Response {
+/// HTTP 流式读块大小（64 KiB）与通道缓冲块数，既能打满网卡吞吐又将单连接内存占用压在 ~256 KiB 内。
+const HTTP_STREAM_CHUNK: usize = 64 * 1024;
+const HTTP_STREAM_QUEUE: usize = 4;
+
+struct FileChunkStream {
+    rx: mpsc::Receiver<std::io::Result<Bytes>>,
+}
+
+impl Stream for FileChunkStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn stream_file_body(mut file: tokio::fs::File) -> Body {
+    let (tx, rx) = mpsc::channel(HTTP_STREAM_QUEUE);
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; HTTP_STREAM_CHUNK];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+    Body::from_stream(FileChunkStream { rx })
+}
+
+async fn serve_file(method: Method, State(st): State<HttpState>, uri: Uri) -> Response {
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, HEAD")],
+            "method not allowed",
+        )
+            .into_response();
+    }
     let Some(rel) = safe_relative(uri.path()) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
     let Some(path) = resolve(&st.root, rel).await else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    if !tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
-        return (StatusCode::NOT_FOUND, "not found").into_response();
-    }
-    let Ok(bytes) = tokio::fs::read(&path).await else {
+    let Ok(file) = tokio::fs::File::open(&path).await else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    ([(header::CONTENT_TYPE, mime_for(&path))], bytes).into_response()
+    let Ok(meta) = file.metadata().await else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if !meta.is_file() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let len = meta.len();
+    let body = if method == Method::HEAD || len == 0 {
+        Body::empty()
+    } else {
+        stream_file_body(file)
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime_for(&path).to_owned()),
+            (header::CONTENT_LENGTH, len.to_string()),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 pub async fn serve_http(addr: SocketAddr, root: Arc<PathBuf>) -> Result<()> {
@@ -196,6 +268,8 @@ const DATA: u16 = 3;
 const ACK: u16 = 4;
 const ERROR: u16 = 5;
 const OACK: u16 = 6;
+/// TFTP 并发传输上限，防止大量重复 RRQ 或异常扫包耗尽端口与文件描述符。
+const MAX_TFTP_TRANSFERS: usize = 64;
 
 /// TFTP 只实现读（RRQ）—— 装机不需要客户端往服务器写任何东西。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -301,7 +375,7 @@ fn ack_pkt(block: u16) -> Vec<u8> {
 
 /// OACK 只回客户端**请求过的**选项 —— RFC 2347 不允许服务端凭空加一个，
 /// 有些固件收到没要过的选项会直接放弃这次传输。
-fn oack_pkt(req: &ReadRequest, size: usize) -> Vec<u8> {
+fn oack_pkt(req: &ReadRequest, size: u64) -> Vec<u8> {
     let mut pairs: Vec<(&str, String)> = Vec::new();
     if req.blksize_requested {
         pairs.push(("blksize", req.blksize.to_string()));
@@ -389,38 +463,64 @@ async fn transfer(root: Arc<PathBuf>, bind: Ipv4Addr, req: ReadRequest, peer: So
         return;
     };
     let Some(rel) = safe_name(&req.filename) else {
-        let _ = sock.send_to(&error_pkt(2, "文件名不合法"), peer).await;
+        let _ = sock.send_to(&error_pkt(2, "invalid filename"), peer).await;
         return;
     };
     let Some(path) = resolve(&root, rel).await else {
-        let _ = sock.send_to(&error_pkt(1, "not found"), peer).await;
+        let _ = sock.send_to(&error_pkt(1, "file not found"), peer).await;
         warn!(file = %req.filename, "TFTP 找不到文件");
         return;
     };
-    let Ok(data) = tokio::fs::read(&path).await else {
-        let _ = sock.send_to(&error_pkt(2, "读不到文件"), peer).await;
+    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+        let _ = sock.send_to(&error_pkt(2, "cannot read file"), peer).await;
         return;
     };
+    let Ok(meta) = file.metadata().await else {
+        let _ = sock.send_to(&error_pkt(2, "cannot read file"), peer).await;
+        return;
+    };
+    if !meta.is_file() {
+        let _ = sock.send_to(&error_pkt(1, "file not found"), peer).await;
+        return;
+    }
+    let total_size = meta.len();
 
     // 协商过的选项必须先收到 ACK(0)，否则固件会把第一个 DATA 当成 OACK 的应答
-    if req.needs_oack() && !send_await_ack(&sock, &oack_pkt(&req, data.len()), 0, peer).await {
+    if req.needs_oack() && !send_await_ack(&sock, &oack_pkt(&req, total_size), 0, peer).await {
         warn!(file = %req.filename, "TFTP 选项协商没有应答");
         return;
     }
 
-    // RFC 1350：文件大小恰好为 blksize 整数倍（含 0 字节文件）时，必须再发一个 0 字节 DATA 结束包
-    let blocks = data.len() / req.blksize + 1;
-    for i in 0..blocks {
-        let start = i * req.blksize;
-        let end = (start + req.blksize).min(data.len());
+    // 流式分块发送，避免把几十 MB 的内核/initrd 整份读进内存。
+    // RFC 1350：文件大小恰好为 blksize 整数倍（含 0 字节文件）时，必须再发一个 0 字节 DATA 结束包。
+    let mut chunk = vec![0u8; req.blksize];
+    let mut block: u16 = 0;
+    let mut total_sent: u64 = 0;
+    loop {
+        let mut filled = 0;
+        while filled < req.blksize {
+            match file.read(&mut chunk[filled..]).await {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => {
+                    let _ = sock.send_to(&error_pkt(2, "cannot read file"), peer).await;
+                    warn!(file = %req.filename, "TFTP 读取文件失败");
+                    return;
+                }
+            }
+        }
         // 块号是 16 位，超过 32 MB 的文件会回绕 —— 内核/initrd 常有这么大
-        let block = ((i + 1) % 65536) as u16;
-        if !send_await_ack(&sock, &data_pkt(block, &data[start..end]), block, peer).await {
+        block = block.wrapping_add(1);
+        if !send_await_ack(&sock, &data_pkt(block, &chunk[..filled]), block, peer).await {
             warn!(file = %req.filename, block, "TFTP 传输中断（ACK 超时或对端中止）");
             return;
         }
+        total_sent += filled as u64;
+        if filled < req.blksize {
+            break;
+        }
     }
-    info!(file = %req.filename, bytes = data.len(), blksize = req.blksize, "TFTP 发送完成");
+    info!(file = %req.filename, bytes = total_sent, blksize = req.blksize, "TFTP 发送完成");
 }
 
 pub async fn serve_tftp(bind: Ipv4Addr, port: u16, root: Arc<PathBuf>) -> Result<()> {
@@ -433,6 +533,7 @@ pub async fn serve_tftp(bind: Ipv4Addr, port: u16, root: Arc<PathBuf>) -> Result
     })?;
     info!(addr = %format!("{bind}:{port}"), "TFTP 服务已就绪（只读 RRQ）");
 
+    let permits = Arc::new(Semaphore::new(MAX_TFTP_TRANSFERS));
     let mut buf = vec![0u8; 2048];
     loop {
         let (n, peer) = match sock.recv_from(&mut buf).await {
@@ -443,12 +544,22 @@ pub async fn serve_tftp(bind: Ipv4Addr, port: u16, root: Arc<PathBuf>) -> Result
         let pkt = buf[..n].to_vec();
         match parse_rrq(&pkt) {
             Ok(req) => {
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    warn!(from = %peer, file = %req.filename, "TFTP 并发传输已达上限，拒绝新请求");
+                    let _ = sock.send_to(&error_pkt(0, "server busy"), peer).await;
+                    continue;
+                };
                 let r = root.clone();
-                tokio::spawn(async move { transfer(r, bind, req, peer).await });
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    transfer(r, bind, req, peer).await;
+                });
             }
             Err(e) => {
                 warn!(error = %e, from = %peer, "忽略一个无法解析的 TFTP 报文");
-                let _ = sock.send_to(&error_pkt(4, "非法 TFTP 请求"), peer).await;
+                let _ = sock
+                    .send_to(&error_pkt(4, "illegal TFTP operation"), peer)
+                    .await;
             }
         }
     }
@@ -743,6 +854,70 @@ mod tests {
         assert_eq!(packets, 3);
         assert_eq!(got, payload);
         handle.await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_boot_server_streams_get_supports_head_and_rejects_post() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!("lessor-http-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 大于单块 HTTP_STREAM_CHUNK（64 KiB），确保跨多块流式发送完整无损
+        let payload: Vec<u8> = (0..(HTTP_STREAM_CHUNK * 2 + 137))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(dir.join("bootx64.efi"), &payload).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = Arc::new(dir.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, http_router(root)).await;
+        });
+
+        async fn raw_req(addr: SocketAddr, method: &str, path: &str) -> (u16, String, Vec<u8>) {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req =
+                format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let pos = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, head, raw[pos + 4..].to_vec())
+        }
+
+        let (status, head, body) = raw_req(addr, "HEAD", "/bootx64.efi").await;
+        assert_eq!(status, 200);
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("content-length: {}", payload.len()))
+        );
+        assert!(body.is_empty(), "HEAD 不应返回消息体");
+
+        let (status, head, body) = raw_req(addr, "GET", "/bootx64.efi").await;
+        assert_eq!(status, 200);
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("content-length: {}", payload.len()))
+        );
+        assert_eq!(body, payload);
+
+        let (status, _, _) = raw_req(addr, "POST", "/bootx64.efi").await;
+        assert_eq!(status, 405);
+
+        server.abort();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

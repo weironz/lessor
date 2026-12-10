@@ -145,7 +145,10 @@ async fn guard(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let is_write = !matches!(req.method(), &axum::http::Method::GET);
+    let is_write = !matches!(
+        req.method(),
+        &axum::http::Method::GET | &axum::http::Method::HEAD
+    );
     if !is_write {
         return next.run(req).await;
     }
@@ -620,6 +623,8 @@ struct StateResponse {
     discovery: DiscoverySettings,
     /// 写操作是否需要令牌。界面据此决定要不要提示输入。
     auth_required: bool,
+    /// 是否处于 `--observe` 只看不答模式（前端与自动化据此避免触发主动发包接口）。
+    observing: bool,
     /// "监听中但一个请求都没收到"时的提示；正常收包时为 `None`。
     ///
     /// 只写日志不够 —— 现场装机的人盯着的是界面，不是终端。
@@ -633,11 +638,12 @@ async fn get_state(State(st): State<AppState>) -> Json<StateResponse> {
     Json(StateResponse {
         version: env!("CARGO_PKG_VERSION"),
         started_at: st.started_at,
-        uptime_secs: now().saturating_sub(st.started_at),
+        uptime_secs: st.uptime_secs(),
         scopes: st.scope_status().await,
         listeners: st.listeners().await,
         discovery: st.discovery_settings().await,
         auth_required: st.auth_enabled(),
+        observing: st.observing(),
         quiet_hint: quiet_note.is_some().then(crate::health::quiet_hint),
         quiet_note,
     })
@@ -697,10 +703,19 @@ struct ProbeLeasesRequest {
 async fn probe_leases(
     State(st): State<AppState>,
     body: Option<Json<ProbeLeasesRequest>>,
-) -> Json<Vec<LeaseView>> {
+) -> Response {
+    if st.observing() {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: "当前处于 --observe 只看不答模式，禁止主动探测租约".into(),
+            }),
+        )
+            .into_response();
+    }
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(450).clamp(150, 3_000));
-    Json(st.probe_leases(req.scope_id.map(ScopeId), timeout).await)
+    Json(st.probe_leases(req.scope_id.map(ScopeId), timeout).await).into_response()
 }
 
 // ---------- Relay 租约候选（给 bmc-provisioner 等自动化消费者） ----------
@@ -861,6 +876,15 @@ async fn post_discover(
     State(state): State<AppState>,
     Json(req): Json<DiscoverRequest>,
 ) -> Response {
+    if state.observing() {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: "当前处于 --observe 只看不答模式，禁止主动网络发现".into(),
+            }),
+        )
+            .into_response();
+    }
     if state.discovery_settings().await.mode == DiscoveryMode::Disabled {
         return (
             StatusCode::CONFLICT,
@@ -870,8 +894,8 @@ async fn post_discover(
         )
             .into_response();
     }
-    if req.prefix > 32 {
-        return bad_request("前缀长度必须在 0-32 之间");
+    if req.prefix == 0 || req.prefix > 32 {
+        return bad_request("前缀长度必须在 1-32 之间");
     }
     let mut opts = discovery::Options::new(Ipv4Cidr {
         addr: req.addr,
@@ -1099,6 +1123,15 @@ async fn post_scope_discover(
     Path(id): Path<u32>,
     Json(req): Json<ScopeDiscoverRequest>,
 ) -> Response {
+    if state.observing() {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: "当前处于 --observe 只看不答模式，禁止主动网络发现".into(),
+            }),
+        )
+            .into_response();
+    }
     if state.discovery_settings().await.mode == DiscoveryMode::Disabled {
         return (
             StatusCode::CONFLICT,
@@ -2033,5 +2066,85 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn head_is_read_only_observe_blocks_active_probes_and_prefix_zero_rejected() {
+        let mut scope = lessor_core::Scope::new(1, "s1", Ipv4Addr::new(10, 30, 0, 0), 24);
+        scope.pools.push(
+            lessor_core::Range::new(Ipv4Addr::new(10, 30, 0, 10), Ipv4Addr::new(10, 30, 0, 20))
+                .unwrap(),
+        );
+        let state = AppState::new(crate::config::Config {
+            listeners: Vec::new(),
+            scopes: vec![scope.clone()],
+            discovery: Default::default(),
+        })
+        .with_token(Some("secret".into()))
+        .with_observe(true);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        // HEAD 免鉴权放行（监控探针常用 HEAD /healthz）
+        let (code, _, _) = http_call(addr, "HEAD", "/healthz", None).await;
+        assert_eq!(code, 200);
+        let (code, _, _) = http_call(addr, "HEAD", "/api/state", None).await;
+        assert_eq!(code, 200);
+
+        // /api/state 暴露 observing = true
+        let (code, _, body) = http_call(addr, "GET", "/api/state", None).await;
+        assert_eq!(code, 200);
+        let st_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(st_json["observing"], true);
+
+        // --observe 模式下主动探测接口全部返回 409 Conflict（带正确 token 跳过 401）
+        let state2 = AppState::new(crate::config::Config {
+            listeners: Vec::new(),
+            scopes: vec![scope],
+            discovery: Default::default(),
+        })
+        .with_observe(true);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, router(state2)).await;
+        });
+
+        for (path, payload) in [
+            ("/api/discover", r#"{"addr":"10.30.0.1","prefix":24}"#),
+            ("/api/v1/scopes/1/discover", r#"{"sweep":false}"#),
+            ("/api/leases/probe", r#"{}"#),
+        ] {
+            let (code, _, _) = http_call(addr2, "POST", path, Some(payload)).await;
+            assert_eq!(code, 409, "{path} 在 observe 模式下必须返回 409");
+        }
+
+        // 非 observe 模式下 prefix=0 返回 400
+        let state3 = AppState::new(crate::config::Config {
+            listeners: Vec::new(),
+            scopes: Vec::new(),
+            discovery: Default::default(),
+        });
+        let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let server3 = tokio::spawn(async move {
+            let _ = axum::serve(listener3, router(state3)).await;
+        });
+        let (code, _, _) = http_call(
+            addr3,
+            "POST",
+            "/api/discover",
+            Some(r#"{"addr":"10.30.0.1","prefix":0}"#),
+        )
+        .await;
+        assert_eq!(code, 400);
+
+        server.abort();
+        server2.abort();
+        server3.abort();
     }
 }

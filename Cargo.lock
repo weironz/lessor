@@ -905,6 +905,7 @@ dependencies = [
  "clap",
  "dhcproto",
  "discovery",
+ "futures-core",
  "lessor-core",
  "lessor-net",
  "rusqlite",

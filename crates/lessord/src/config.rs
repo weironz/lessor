@@ -283,11 +283,10 @@ impl Config {
 
     /// 从命令行参数拼一个单网段配置 —— 临时起一个 DHCP 时不必写配置文件。
     pub fn from_quick(o: Quick) -> Result<Self> {
-        let mask = if o.prefix >= 32 {
-            u32::MAX
-        } else {
-            u32::MAX.checked_shl(32 - u32::from(o.prefix)).unwrap_or(0)
-        };
+        if o.prefix == 0 || o.prefix > 32 {
+            bail!("前缀长度必须在 1-32 之间，收到 {}", o.prefix);
+        }
+        let mask = u32::MAX.checked_shl(32 - u32::from(o.prefix)).unwrap_or(0);
         // 没给本机地址就整个空着起 —— 网卡和地址池都在界面上选
         let Some(server_ip) = o.server_ip else {
             let cfg = Self {
@@ -670,5 +669,22 @@ mod tests {
         c.discovery.mode = DiscoveryMode::Periodic;
         c.discovery.interval_secs = 10;
         assert!(c.check().is_err());
+
+        // prefix=0 与 >32 在 from_quick 中均应拒绝
+        assert!(
+            Config::from_quick(Quick {
+                server_ip: Some(ip(192, 168, 88, 1)),
+                prefix: 0,
+                pool: None,
+                router: None,
+                dns: vec![],
+                lease_secs: 3600,
+                iface: None,
+                reservations: vec![],
+                boot: None,
+                extra_options: vec![],
+            })
+            .is_err()
+        );
     }
 }

@@ -290,44 +290,26 @@ fn print_success() {
 
 #[cfg(windows)]
 fn install_on(exe: &std::path::Path, args: &str) -> Result<()> {
-    // sc.exe 的 binPath= 后面必须有空格，且整条命令行要作为一个参数传。
-    // 可执行文件路径可能含空格，所以内层再加一层引号。
-    let bin = format!("\"{}\" {args}", exe.display());
-    run(
-        "sc.exe",
-        &[
-            "create",
-            "lessord",
-            "binPath=",
-            &bin,
-            "start=",
-            "auto",
-            "DisplayName=",
-            "lessor DHCP 服务",
-        ],
-    )?;
-    // 崩溃后自动重启：5 秒、10 秒、之后每 30 秒
-    let _ = run(
-        "sc.exe",
-        &[
-            "failure",
-            "lessord",
-            "reset=",
-            "86400",
-            "actions=",
-            "restart/5000/restart/10000/restart/30000",
-        ],
-    );
-    run("sc.exe", &["start", "lessord"])?;
-    Ok(())
+    let cmd = if args.is_empty() {
+        format!("\"{}\"", exe.display())
+    } else {
+        format!("\"{}\" {args}", exe.display())
+    };
+    bail!(
+        "Windows 下暂不支持通过 --install-service 直接注册原生系统服务：\n\
+         lessord 是标准控制台进程，未实现 Windows SCM 控制协议；用 sc.exe 直接注册会在启动后因超时报 Error 1053。\n\n\
+         推荐替代方式：\n\
+           1. 使用 NSSM / WinSW 托管为 Windows 服务，例如：\n\
+              nssm install lessord {cmd}\n\
+           2. 使用 Windows「任务计划程序」配置开机以 SYSTEM/管理员身份启动：\n\
+              {cmd}\n\
+           3. 现场临时装机可直接双击桌面端或命令行运行 lessord。\n\n\
+         如果此前曾用旧版本注册过残留的 sc.exe 服务项，仍可执行 lessord --uninstall-service 清理。"
+    )
 }
 
 #[cfg(windows)]
-fn print_success() {
-    println!("已注册为 Windows 服务并启动。");
-    println!("  状态：sc query lessord");
-    println!("  卸载：lessord --uninstall-service");
-}
+fn print_success() {}
 
 #[cfg(not(any(target_os = "linux", windows)))]
 fn install_on(_exe: &std::path::Path, _args: &str) -> Result<()> {
@@ -589,6 +571,16 @@ Access is denied.",
         let h = not_running_hint();
         assert!(h.contains("相对路径"), "实际: {h}");
         assert!(h.contains("工作目录"), "实际: {h}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_service_fails_fast_with_guidance() {
+        let err = install_on(std::path::Path::new(r"C:\lessord.exe"), "--serve-empty")
+            .expect_err("Windows 未实现 SCM 协议，--install-service 应明确拒绝")
+            .to_string();
+        assert!(err.contains("1053"), "应解释 Error 1053 原因: {err}");
+        assert!(err.contains("NSSM"), "应给出 NSSM 替代建议: {err}");
     }
 
     #[test]

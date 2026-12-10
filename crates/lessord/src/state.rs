@@ -413,6 +413,9 @@ pub struct Counters {
     /// 暂时没有客户端"从服务端看长得一模一样。这个时间戳是唯一能把两者
     /// 分开的依据，也是空闲自动退出的判据。
     pub last_packet_at: std::sync::atomic::AtomicU64,
+    /// 最后一次收到报文时距离进程启动的单调毫秒数（>= 1）；0 表示尚未收过包。
+    /// 用于 --idle-exit 计时，免疫系统时钟 NTP 跳变。
+    pub last_packet_elapsed_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Counters {
@@ -454,6 +457,10 @@ pub struct AppState {
     inner: Arc<RwLock<Inner>>,
     events: broadcast::Sender<Event>,
     pub started_at: UnixTime,
+    /// 单调启动时刻，用于 uptime / quiet_note / --idle-exit，免疫系统时钟跳变。
+    pub started_instant: tokio::time::Instant,
+    /// 串行化配置修改与持久化，允许磁盘 fsync 在释放 `inner` 锁之后进行，不阻塞 DHCP 握手。
+    config_edit_lock: Arc<tokio::sync::Mutex<()>>,
     /// 管理接口令牌。`None` 表示未启用鉴权 —— 只在默认的
     /// 仅监听 127.0.0.1 场景下可接受。
     token: Option<Arc<str>>,
@@ -640,6 +647,8 @@ impl AppState {
             })),
             events,
             started_at: now(),
+            started_instant: tokio::time::Instant::now(),
+            config_edit_lock: Arc::new(tokio::sync::Mutex::new(())),
             token: None,
             new_listener: None,
             config_path: None,
@@ -720,23 +729,51 @@ impl AppState {
         self
     }
 
-    /// 把当前配置写回文件。
+    /// 进程已运行时长（秒，基于单调时钟）。
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_instant.elapsed().as_secs()
+    }
+
+    /// 记录一次收到 DHCP 报文的活动时刻（同时更新 Unix 时间戳与单调时钟）。
+    pub fn record_packet_activity(&self, at: UnixTime) {
+        self.counters
+            .last_packet_at
+            .store(at, std::sync::atomic::Ordering::Relaxed);
+        let elapsed_ms =
+            u64::try_from(self.started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.counters
+            .last_packet_elapsed_ms
+            .store(elapsed_ms.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 把配置原子写回文件（放到阻塞线程池执行，绝不在持有 `inner` 写锁时做磁盘 fsync）。
     ///
     /// 先写临时文件再原子改名 —— 直接覆盖的话，写到一半掉电会留下
     /// 半个 JSON，下次启动直接起不来。
-    fn commit_config(&self, current: &mut Inner, next: Config) -> Result<(), ConfigChangeError> {
-        // 调用方持有写锁。落盘和发布新状态之间没有 await，
-        // 并发请求看不到半完成的修改，也不会重写较新的配置。
-        if let Some(path) = &self.config_path
-            && let Err(error) = next.save(path)
-        {
-            tracing::error!(path = %path.display(), %error, "配置保存失败");
-            return Err(ConfigChangeError::Persist);
+    async fn persist_config(&self, next: &Config) -> Result<(), ConfigChangeError> {
+        let Some(path) = self.config_path.clone() else {
+            return Ok(());
+        };
+        let snapshot = next.clone();
+        let write_path = path.to_path_buf();
+        match tokio::task::spawn_blocking(move || snapshot.save(&write_path)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                tracing::error!(path = %path.display(), %error, "配置保存失败");
+                Err(ConfigChangeError::Persist)
+            }
+            Err(error) => {
+                tracing::error!(path = %path.display(), %error, "配置保存任务异常中止");
+                Err(ConfigChangeError::Persist)
+            }
         }
+    }
+
+    /// 把已落盘的配置发布到内存状态。调用方已持有 `config_edit_lock`。
+    fn publish_config(current: &mut Inner, next: Config) {
         current.listeners = next.listeners;
         current.server.scopes = next.scopes;
         current.discovery_settings = next.discovery;
-        Ok(())
     }
 
     /// 原子写入设备发现状态。发现失败不影响 DHCP；下次扫描会再写一次。
@@ -809,9 +846,7 @@ impl AppState {
         drop(g);
 
         Counters::bump(&self.counters.packets);
-        self.counters
-            .last_packet_at
-            .store(at, std::sync::atomic::Ordering::Relaxed);
+        self.record_packet_activity(at);
         match &outcome {
             Outcome::Reply(r) => match reply_label(&r.msg) {
                 "OFFER" => Counters::bump(&self.counters.offers),
@@ -1152,11 +1187,12 @@ impl AppState {
         {
             let mut probes = self.lease_probes.write().await;
             for ip in ips {
+                let prev_is_bmc = probes.get(&(scope_id, ip)).is_some_and(|p| p.is_bmc);
                 probes.insert(
                     (scope_id, ip),
                     LeaseReachability {
                         online: false,
-                        is_bmc: false,
+                        is_bmc: prev_is_bmc,
                         via: None,
                         port: None,
                         rtt_ms: None,
@@ -1285,8 +1321,8 @@ impl AppState {
         mode: Option<DiscoveryMode>,
         interval_secs: Option<u64>,
     ) -> Result<DiscoverySettings, ConfigChangeError> {
-        let mut g = self.inner.write().await;
-        let mut next = g.config();
+        let _edit = self.config_edit_lock.lock().await;
+        let mut next = self.inner.read().await.config();
         let settings = &mut next.discovery;
         settings.mode = mode.unwrap_or(settings.mode);
         settings.interval_secs = interval_secs.unwrap_or(settings.interval_secs);
@@ -1298,8 +1334,11 @@ impl AppState {
             ]));
         }
         let settings = settings.clone();
-        self.commit_config(&mut g, next)?;
-        drop(g);
+        self.persist_config(&next).await?;
+        {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, next);
+        }
         self.emit(Event::SettingsChanged);
         Ok(settings)
     }
@@ -1493,11 +1532,7 @@ impl AppState {
 
         let _ = writeln!(out, "# HELP lessor_uptime_seconds 进程已运行时长");
         let _ = writeln!(out, "# TYPE lessor_uptime_seconds gauge");
-        let _ = writeln!(
-            out,
-            "lessor_uptime_seconds {}",
-            now().saturating_sub(self.started_at)
-        );
+        let _ = writeln!(out, "lessor_uptime_seconds {}", self.uptime_secs());
 
         // 按作用域的容量与占用 —— 告警最常用的就是"池要满了"
         let escape_label = |v: &str| {
@@ -1646,7 +1681,8 @@ impl AppState {
             scope.boot = self.default_boot.as_deref().cloned();
         }
 
-        let mut g = self.inner.write().await;
+        let _edit = self.config_edit_lock.lock().await;
+        let mut next = self.inner.read().await.config();
 
         let mut problems = Vec::new();
         if !scope.via_relay && !scope.contains(server_ip) {
@@ -1660,10 +1696,12 @@ impl AppState {
         // 它的 server_ip。找不到才是真的错 —— 那说明这台机器根本不在
         // 用户填的网段里，建了作用域也收不到包。
         let mut listener_to_start = None;
-        if !g.listeners.iter().any(|l| l.server_ip == server_ip) {
-            match Listener::for_local_address(server_ip) {
-                Ok(listener) => listener_to_start = Some(listener),
-                Err(error) => problems.push(error.to_string()),
+        if !next.listeners.iter().any(|l| l.server_ip == server_ip) {
+            match tokio::task::spawn_blocking(move || Listener::for_local_address(server_ip)).await
+            {
+                Ok(Ok(listener)) => listener_to_start = Some(listener),
+                Ok(Err(error)) => problems.push(error.to_string()),
+                Err(error) => problems.push(format!("校验本机监听地址失败：{error}")),
             }
         }
 
@@ -1674,7 +1712,7 @@ impl AppState {
                 .exclusions
                 .push(lessor_core::Range::new(server_ip, server_ip).expect("单地址范围总是有效"));
         }
-        let mut listeners = g.listeners.clone();
+        let mut listeners = next.listeners.clone();
         listeners.extend(listener_to_start.iter().cloned());
         if !scope.via_relay {
             let matching_ips: Vec<Ipv4Addr> = listeners
@@ -1700,9 +1738,7 @@ impl AppState {
         }
         problems.extend(scope.validate().iter().map(ToString::to_string));
         problems.extend(scope.boot_problems());
-        if let Some(error) =
-            crate::config::scope_conflict(&scope, g.server.scopes.iter(), &listeners)
-        {
+        if let Some(error) = crate::config::scope_conflict(&scope, next.scopes.iter(), &listeners) {
             problems.push(error);
         }
         if !problems.is_empty() {
@@ -1710,18 +1746,20 @@ impl AppState {
         }
 
         // id 由服务端分配，前端不该猜
-        let last_id = g.server.scopes.iter().map(|s| s.id.0).max().unwrap_or(0);
+        let last_id = next.scopes.iter().map(|s| s.id.0).max().unwrap_or(0);
         let id = ScopeId(
             last_id
                 .checked_add(1)
                 .ok_or_else(|| ConfigChangeError::Invalid(vec!["作用域 ID 已耗尽".to_owned()]))?,
         );
         scope.id = id;
-        let mut next = g.config();
         next.scopes.push(scope);
         next.listeners = listeners;
-        self.commit_config(&mut g, next)?;
-        drop(g);
+        self.persist_config(&next).await?;
+        {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, next);
+        }
 
         // 真正把收包任务起起来。发不出去（main 已退出）时作用域仍然建了，
         // 但收不到包 —— 这种情况只在关停途中出现。
@@ -1755,11 +1793,12 @@ impl AppState {
         http_url: Option<String>,
         expected: Option<Option<String>>,
     ) -> Result<(), ConfigChangeError> {
-        let mut g = self.inner.write().await;
-        let Some(index) = g.server.scopes.iter().position(|s| s.id == id) else {
+        let _edit = self.config_edit_lock.lock().await;
+        let mut config = self.inner.read().await.config();
+        let Some(index) = config.scopes.iter().position(|s| s.id == id) else {
             return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
         };
-        let mut next = g.server.scopes[index].clone();
+        let mut next = config.scopes[index].clone();
         if let Some(exp) = expected {
             let current = next.boot.as_ref().and_then(|b| b.http_url.as_deref());
             let exp_norm = exp.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -1795,10 +1834,12 @@ impl AppState {
             return Err(ConfigChangeError::Invalid(problems));
         }
 
-        let mut config = g.config();
         config.scopes[index] = next;
-        self.commit_config(&mut g, config)?;
-        drop(g);
+        self.persist_config(&config).await?;
+        {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, config);
+        }
 
         self.emit(Event::ScopesChanged);
         Ok(())
@@ -1813,18 +1854,20 @@ impl AppState {
         id: ScopeId,
         patch: ScopePatch,
     ) -> Result<(), ConfigChangeError> {
-        let mut g = self.inner.write().await;
-        let Some(index) = g.server.scopes.iter().position(|s| s.id == id) else {
+        let _edit = self.config_edit_lock.lock().await;
+        let mut config = self.inner.read().await.config();
+        let Some(index) = config.scopes.iter().position(|s| s.id == id) else {
             return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
         };
 
         // 改在副本上验证，通过了才落回去 —— 免得校验失败时留下半改的状态
-        let mut next = g.server.scopes[index].clone();
+        let mut next = config.scopes[index].clone();
         let old_subnet = next.subnet;
         let old_prefix = next.prefix;
         let old_server_ip = (!next.via_relay)
             .then(|| {
-                g.listeners
+                config
+                    .listeners
                     .iter()
                     .find(|l| next.contains(l.server_ip))
                     .map(|l| l.server_ip)
@@ -1832,7 +1875,7 @@ impl AppState {
             .flatten();
 
         let mut problems: Vec<String> = Vec::new();
-        let mut listeners = g.listeners.clone();
+        let mut listeners = config.listeners.clone();
         let mut listener_to_start: Option<Listener> = None;
 
         if patch.server_ip.is_some() || patch.prefix.is_some() {
@@ -1852,12 +1895,19 @@ impl AppState {
 
                     if subnet_changed || listener_changed {
                         if !listeners.iter().any(|l| l.server_ip == new_ip) {
-                            match Listener::for_local_address(new_ip) {
-                                Ok(l) => {
+                            match tokio::task::spawn_blocking(move || {
+                                Listener::for_local_address(new_ip)
+                            })
+                            .await
+                            {
+                                Ok(Ok(l)) => {
                                     listeners.push(l.clone());
                                     listener_to_start = Some(l);
                                 }
-                                Err(error) => problems.push(error.to_string()),
+                                Ok(Err(error)) => problems.push(error.to_string()),
+                                Err(error) => {
+                                    problems.push(format!("校验本机监听地址失败：{error}"))
+                                }
                             }
                         }
 
@@ -1895,8 +1945,7 @@ impl AppState {
                         if let Some(old_ip) = old_server_ip
                             && old_ip != new_ip
                         {
-                            let still_used = g
-                                .server
+                            let still_used = config
                                 .scopes
                                 .iter()
                                 .filter(|s| s.id != id)
@@ -1973,7 +2022,7 @@ impl AppState {
         problems.extend(next.boot_problems());
         if let Some(error) = crate::config::scope_conflict(
             &next,
-            g.server.scopes.iter().filter(|s| s.id != id),
+            config.scopes.iter().filter(|s| s.id != id),
             &listeners,
         ) {
             problems.push(error);
@@ -1983,18 +2032,20 @@ impl AppState {
         }
 
         let subnet_changed = next.subnet != old_subnet || next.prefix != old_prefix;
-        let mut config = g.config();
         config.scopes[index] = next;
         config.listeners = listeners;
-        self.commit_config(&mut g, config)?;
+        self.persist_config(&config).await?;
 
-        let dropped_leases = if subnet_changed {
-            g.discoveries.remove(&id);
-            g.store.clear_scope(id)
-        } else {
-            0
+        let dropped_leases = {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, config);
+            if subnet_changed {
+                g.discoveries.remove(&id);
+                g.store.clear_scope(id)
+            } else {
+                0
+            }
         };
-        drop(g);
 
         if let (Some(tx), Some(l)) = (&self.new_listener, listener_to_start) {
             let _ = tx.send(l);
@@ -2022,16 +2073,20 @@ impl AppState {
     /// 会以 NoMatchingScope 落地，界面上看得见。贸然关掉反而会让同网段
     /// 新建的作用域收不到包。
     pub async fn remove_scope(&self, id: ScopeId) -> Result<usize, ConfigChangeError> {
-        let mut g = self.inner.write().await;
-        let mut next = g.config();
+        let _edit = self.config_edit_lock.lock().await;
+        let mut next = self.inner.read().await.config();
+        let before = next.scopes.len();
         next.scopes.retain(|s| s.id != id);
-        if next.scopes.len() == g.server.scopes.len() {
+        if next.scopes.len() == before {
             return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
         }
-        self.commit_config(&mut g, next)?;
-        let dropped = g.store.clear_scope(id);
-        g.discoveries.remove(&id);
-        drop(g);
+        self.persist_config(&next).await?;
+        let dropped = {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, next);
+            g.discoveries.remove(&id);
+            g.store.clear_scope(id)
+        };
 
         self.lease_probes
             .write()
@@ -2092,9 +2147,12 @@ impl AppState {
         mut r: lessor_core::scope::Reservation,
     ) -> Result<(), ConfigChangeError> {
         r.boot = r.boot.filter(|b| !b.is_empty());
-        let mut g = self.inner.write().await;
-        Self::ensure_reservation_ip_usable(&g, id, &r.client, r.ip)?;
-        let mut next = g.config();
+        let _edit = self.config_edit_lock.lock().await;
+        let mut next = {
+            let g = self.inner.read().await;
+            Self::ensure_reservation_ip_usable(&g, id, &r.client, r.ip)?;
+            g.config()
+        };
         let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
             return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
         };
@@ -2108,9 +2166,11 @@ impl AppState {
         if !problems.is_empty() {
             return Err(ConfigChangeError::Invalid(problems));
         }
-        self.commit_config(&mut g, next)?;
-
-        drop(g);
+        self.persist_config(&next).await?;
+        {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, next);
+        }
 
         self.emit(Event::ScopesChanged);
         Ok(())
@@ -2123,22 +2183,24 @@ impl AppState {
         client: &lessor_core::ClientId,
         patch: ReservationPatch,
     ) -> Result<(), ConfigChangeError> {
-        let mut g = self.inner.write().await;
-        let Some(existing_scope) = g.server.scope(id) else {
-            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
+        let _edit = self.config_edit_lock.lock().await;
+        let mut next = {
+            let g = self.inner.read().await;
+            let Some(existing_scope) = g.server.scope(id) else {
+                return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
+            };
+            if !existing_scope
+                .reservations
+                .iter()
+                .any(|x| &x.client == client)
+            {
+                return Err(ConfigChangeError::NotFound("没有这条保留".into()));
+            }
+            if let Some(new_ip) = patch.ip {
+                Self::ensure_reservation_ip_usable(&g, id, client, new_ip)?;
+            }
+            g.config()
         };
-        if !existing_scope
-            .reservations
-            .iter()
-            .any(|x| &x.client == client)
-        {
-            return Err(ConfigChangeError::NotFound("没有这条保留".into()));
-        }
-        if let Some(new_ip) = patch.ip {
-            Self::ensure_reservation_ip_usable(&g, id, client, new_ip)?;
-        }
-
-        let mut next = g.config();
         let scope = next
             .scopes
             .iter_mut()
@@ -2165,8 +2227,11 @@ impl AppState {
         if !problems.is_empty() {
             return Err(ConfigChangeError::Invalid(problems));
         }
-        self.commit_config(&mut g, next)?;
-        drop(g);
+        self.persist_config(&next).await?;
+        {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, next);
+        }
 
         self.emit(Event::ScopesChanged);
         Ok(())
@@ -2178,8 +2243,8 @@ impl AppState {
         id: ScopeId,
         client: &lessor_core::ClientId,
     ) -> Result<bool, ConfigChangeError> {
-        let mut g = self.inner.write().await;
-        let mut next = g.config();
+        let _edit = self.config_edit_lock.lock().await;
+        let mut next = self.inner.read().await.config();
         let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
             return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
         };
@@ -2187,8 +2252,11 @@ impl AppState {
         scope.reservations.retain(|x| &x.client != client);
         let removed = scope.reservations.len() != before;
         if removed {
-            self.commit_config(&mut g, next)?;
-            drop(g);
+            self.persist_config(&next).await?;
+            {
+                let mut g = self.inner.write().await;
+                Self::publish_config(&mut g, next);
+            }
             self.emit(Event::ScopesChanged);
         }
         Ok(removed)

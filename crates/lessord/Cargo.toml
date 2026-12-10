@@ -20,6 +20,7 @@ rust-embed.workspace = true
 dhcproto.workspace = true
 tokio.workspace = true
 axum.workspace = true
+futures-core.workspace = true
 socket2.workspace = true
 clap.workspace = true
 serde.workspace = true

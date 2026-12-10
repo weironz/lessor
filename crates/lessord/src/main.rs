@@ -40,8 +40,8 @@ struct Cli {
     #[arg(long, value_name = "IP")]
     listen: Option<Ipv4Addr>,
 
-    /// 子网前缀长度
-    #[arg(long, default_value_t = 24, value_name = "LEN")]
+    /// 子网前缀长度（1-32）
+    #[arg(long, default_value_t = 24, value_name = "LEN", value_parser = clap::value_parser!(u8).range(1..=32))]
     prefix: u8,
 
     /// 地址池，形如 192.168.88.10-192.168.88.20
@@ -144,7 +144,7 @@ struct Cli {
     #[arg(long, value_name = "路径")]
     lease_db: Option<PathBuf>,
 
-    /// 注册成系统服务（systemd / Windows 服务）后退出。
+    /// 注册成 Linux systemd 系统服务后退出（Windows 请用 NSSM / WinSW / 任务计划程序托管）。
     /// 其余参数会被记进服务的启动命令行。
     #[arg(long)]
     install_service: bool,

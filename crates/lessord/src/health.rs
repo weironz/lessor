@@ -39,6 +39,10 @@ impl BoundListeners {
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
         self.0.lock().expect("listener registry").contains_key(&ip)
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().expect("listener registry").is_empty()
+    }
 }
 
 pub struct BoundListener<'a> {
@@ -121,13 +125,16 @@ pub fn quiet_hint() -> &'static str {
 
 /// 一句话说清此刻的收包状况，给界面和 `/api/state` 用。
 ///
-/// `None` 表示没什么可说的（正常在收包）。
+/// `None` 表示没什么可说的（正常在收包，或尚未绑定任何监听器）。
 pub fn quiet_note(state: &AppState) -> Option<String> {
+    if state.bound_listeners.is_empty() {
+        return None;
+    }
     let c = &state.counters;
     if Counters::get(&c.packets) > 0 {
         return None;
     }
-    let secs = crate::state::now().saturating_sub(state.started_at);
+    let secs = state.uptime_secs();
     (secs >= QUIET_FIRST.as_secs()).then(|| {
         format!("已监听 {secs} 秒，一个 DHCP 请求都没收到 —— 可能是防火墙拦掉了入站包，也可能网段上暂时没有客户端")
     })
@@ -142,7 +149,12 @@ pub async fn watch_quiet(state: AppState) {
             // 收到过就再也不用管了 —— 通路是通的，之后的安静是网段的事
             return;
         }
-        let secs = crate::state::now().saturating_sub(state.started_at);
+        if state.bound_listeners.is_empty() {
+            // --serve-empty 等无监听器状态不误报防火墙告警；后续新增监听器后再继续观察
+            tokio::time::sleep(QUIET_FIRST).await;
+            continue;
+        }
+        let secs = state.uptime_secs();
         warn!(
             listening_secs = secs,
             "监听中，但一个 DHCP 请求都没收到。\n{}",
@@ -159,21 +171,25 @@ pub async fn watch_quiet(state: AppState) {
 /// 给现场临时使用：装完机走人，不用记得回来关掉它。常驻部署不该开 ——
 /// 常驻服务本来就该一直在，没人要地址不代表它该消失。
 pub async fn wait_until_idle(state: AppState, idle: Duration) {
-    // 一秒一查足够了，这个判断本身没有任何代价
+    // 一秒一查足够了，这个判断本身没有任何代价；使用单调时钟免疫 NTP/手动校时跳变
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tick.tick().await;
 
-        let last = Counters::get(&state.counters.last_packet_at);
+        let now_ms = u64::try_from(state.started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last_ms = Counters::get(&state.counters.last_packet_elapsed_ms);
         // 一个包都还没收到时，从启动时刻开始算 —— 否则"起来就没人理"
         // 这种情况会永远等下去，而那恰恰是最该自己退出的情况
-        let since =
-            crate::state::now().saturating_sub(if last == 0 { state.started_at } else { last });
+        let idle_ms = if last_ms == 0 {
+            now_ms
+        } else {
+            now_ms.saturating_sub(last_ms)
+        };
 
-        if since >= idle.as_secs() {
+        if Duration::from_millis(idle_ms) >= idle {
             info!(
-                idle_secs = since,
-                had_traffic = last != 0,
+                idle_secs = idle_ms / 1000,
+                had_traffic = last_ms != 0,
                 "空闲超时，按 --idle-exit 自行退出"
             );
             return;
@@ -181,21 +197,45 @@ pub async fn wait_until_idle(state: AppState, idle: Duration) {
     }
 }
 
-/// 收到中断信号。第二次按下就不再等了 —— 现场按 Ctrl-C 没反应的时候，
-/// 人只会再按一次，那时它必须真的立刻死掉。
+/// 收到中断信号（Ctrl-C 或 Unix SIGTERM）。Ctrl-C 第二次按下就不再等了 ——
+/// 现场按 Ctrl-C 没反应的时候，人只会再按一次，那时它必须真的立刻死掉。
 pub async fn shutdown_signal() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        // 装不上处理器就永远不返回，让别的退出路径接管
-        std::future::pending::<()>().await;
-    }
-    info!("收到中断，正在退出 —— 再按一次 Ctrl-C 立即结束");
-
-    tokio::spawn(async {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("再次收到中断，立即结束。");
-            std::process::exit(130); // 128 + SIGINT
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
         }
-    });
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            // 装不上处理器就永远不返回，让别的退出路径接管
+            std::future::pending::<()>().await;
+        }
+    };
+
+    let from_ctrl_c = tokio::select! {
+        _ = ctrl_c => true,
+        _ = terminate => false,
+    };
+
+    if from_ctrl_c {
+        info!("收到中断，正在退出 —— 再按一次 Ctrl-C 立即结束");
+
+        tokio::spawn(async {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                eprintln!("再次收到中断，立即结束。");
+                std::process::exit(130); // 128 + SIGINT
+            }
+        });
+    } else {
+        info!("收到 SIGTERM，正在退出");
+    }
 }
 
 #[cfg(test)]
@@ -232,8 +272,8 @@ mod tests {
     async fn idle_exit_counts_from_startup_when_nothing_ever_arrived() {
         // "起来就没人理"恰恰是最该自己退出的情况。从"最后一个包"算的话
         // 这种情况永远等不到退出，因为压根没有最后一个包。
-        let mut st = bare_state();
-        st.started_at -= 100;
+        let st = bare_state();
+        tokio::time::advance(Duration::from_secs(100)).await;
         tokio::time::timeout(
             Duration::from_secs(5),
             wait_until_idle(st, Duration::from_secs(10)),
@@ -246,15 +286,29 @@ mod tests {
     async fn idle_exit_waits_while_traffic_is_recent() {
         // 刚收过包就不能退 —— 否则一批机器装到一半服务自己走了
         let st = bare_state();
-        st.counters
-            .last_packet_at
-            .store(crate::state::now(), std::sync::atomic::Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        st.record_packet_activity(crate::state::now());
         let r = tokio::time::timeout(
             Duration::from_secs(5),
             wait_until_idle(st, Duration::from_secs(3600)),
         )
         .await;
         assert!(r.is_err(), "流量还新鲜时不该退出");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_note_stays_silent_without_bound_listeners() {
+        let st = bare_state();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(
+            quiet_note(&st).is_none(),
+            "没有绑定任何监听器时（如 --serve-empty）不应误报未收到包"
+        );
+        let _guard = st.bound_listeners.track(Ipv4Addr::LOCALHOST);
+        assert!(
+            quiet_note(&st).is_some(),
+            "绑定监听器后超时未收包应给出提示"
+        );
     }
 
     #[test]

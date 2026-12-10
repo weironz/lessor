@@ -26,6 +26,7 @@ thiserror = "2"
 tracing   = "0.1"
 tokio     = { version = "1", features = ["full"] }
 axum      = { version = "0.8", features = ["ws"] }
+futures-core = "0.3"
 socket2   = { version = "0.5", features = ["all"] }
 clap      = { version = "4", features = ["derive", "env"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
