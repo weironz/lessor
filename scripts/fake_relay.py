@@ -60,56 +60,52 @@ def main():
     s.settimeout(5)
     ok = True
 
-    for label, pkt, want in [
-        ("DISCOVER", build(1), 2),
-        (None, None, None),
-    ]:
-        if label is None:
-            break
-        s.sendto(pkt, SERVER)
-        try:
-            data, frm = s.recvfrom(2048)
-        except socket.timeout:
-            print(f"!! {label} 没有收到应答")
-            return 1
-        yiaddr, giaddr, o = parse(data)
-        mt = o.get(53, b"\x00")[0]
-        sid = socket.inet_ntoa(o[54]) if 54 in o else "-"
-        print(f"{label} -> 应答类型={mt} yiaddr={yiaddr} giaddr={giaddr} server-id={sid}")
-        print(f"   来自 {frm}（中继应当在服务端口收到单播）")
-        if mt != want:
-            print(f"!! 应答类型不对，期望 {want}")
-            ok = False
-        if not yiaddr.startswith("192.168.233."):
-            print(f"!! 地址不是从被中继网段的池里分的：{yiaddr}")
-            ok = False
-        if giaddr != RELAY_IP:
-            print(f"!! giaddr 没有原样带回：{giaddr}")
-            ok = False
-        if 1 in o:
-            print(f"   掩码={socket.inet_ntoa(o[1])}", end="")
-        if 3 in o:
-            print(f" 网关={socket.inet_ntoa(o[3])}", end="")
-        if 6 in o:
-            print(f" DNS={socket.inet_ntoa(o[6])}", end="")
-        print()
+    label, pkt, want = "DISCOVER", build(1), 2
+    s.sendto(pkt, SERVER)
+    try:
+        data, frm = s.recvfrom(2048)
+    except socket.timeout:
+        print(f"!! {label} 没有收到应答")
+        return 1
+    yiaddr, giaddr, o = parse(data)
+    mt = o.get(53, b"\x00")[0]
+    sid = socket.inet_ntoa(o[54]) if 54 in o else "-"
+    print(f"{label} -> 应答类型={mt} yiaddr={yiaddr} giaddr={giaddr} server-id={sid}")
+    print(f"   来自 {frm}（中继应当在服务端口收到单播）")
+    if mt != want:
+        print(f"!! 应答类型不对，期望 {want}")
+        ok = False
+    if not yiaddr.startswith("192.168.233."):
+        print(f"!! 地址不是从被中继网段的池里分的：{yiaddr}")
+        ok = False
+    if giaddr != RELAY_IP:
+        print(f"!! giaddr 没有原样带回：{giaddr}")
+        ok = False
+    if 1 in o:
+        print(f"   掩码={socket.inet_ntoa(o[1])}", end="")
+    if 3 in o:
+        print(f" 网关={socket.inet_ntoa(o[3])}", end="")
+    if 6 in o:
+        dns = ",".join(socket.inet_ntoa(o[6][i:i + 4]) for i in range(0, len(o[6]), 4))
+        print(f" DNS={dns}", end="")
+    print()
 
-        # 接着走 REQUEST，确认完整握手都走中继路径
-        s.sendto(build(3, requested=yiaddr, server_id=sid), SERVER)
-        try:
-            data, frm = s.recvfrom(2048)
-        except socket.timeout:
-            print("!! REQUEST 没有收到应答")
-            return 1
-        y2, g2, o2 = parse(data)
-        mt2 = o2.get(53, b"\x00")[0]
-        print(f"REQUEST  -> 应答类型={mt2} yiaddr={y2} giaddr={g2}")
-        if mt2 != 5:
-            print("!! 不是 ACK")
-            ok = False
-        if y2 != yiaddr:
-            print(f"!! ACK 给的地址和 OFFER 不一致：{y2} != {yiaddr}")
-            ok = False
+    # 接着走 REQUEST，确认完整握手都走中继路径
+    s.sendto(build(3, requested=yiaddr, server_id=sid), SERVER)
+    try:
+        data, frm = s.recvfrom(2048)
+    except socket.timeout:
+        print("!! REQUEST 没有收到应答")
+        return 1
+    y2, g2, o2 = parse(data)
+    mt2 = o2.get(53, b"\x00")[0]
+    print(f"REQUEST  -> 应答类型={mt2} yiaddr={y2} giaddr={g2}")
+    if mt2 != 5:
+        print("!! 不是 ACK")
+        ok = False
+    if y2 != yiaddr:
+        print(f"!! ACK 给的地址和 OFFER 不一致：{y2} != {yiaddr}")
+        ok = False
 
     print("\n中继路径通过" if ok else "\n中继路径有问题")
     return 0 if ok else 1

@@ -33,12 +33,13 @@ services:
     profiles: [check]
     command:
       - sh
+      - -eu
       - -c
       - |
         rustup component add clippy rustfmt >/dev/null 2>&1
         cargo fmt --all --check && echo "fmt 通过"
         cargo clippy --workspace --all-targets -- -D warnings && echo "clippy 通过"
-        cargo test --workspace 2>&1 | grep -E "^test result|FAILED"
+        cargo test --workspace
 
   # 已知漏洞 / 许可证 / 依赖来源。策略和每条的理由在 deny.toml。
   # cargo-deny 装进命名卷，装一次后续直接用。
@@ -95,7 +96,9 @@ services:
   client:
     profiles: [regression]
     image: busybox:1.37
-    depends_on: [lessord]
+    depends_on:
+      lessord:
+        condition: service_healthy
     cap_add: [NET_ADMIN]
     networks:
       lab:
@@ -106,8 +109,6 @@ services:
       - sh
       - -c
       - |
-        echo "等待 lessord 就绪..."
-        sleep 3
         cat > /tmp/hook <<'HOOK'
         #!/bin/sh
         [ "$$1" = "bound" ] && {
@@ -121,12 +122,15 @@ services:
           echo "  租期    : $${lease}s"
           echo "  服务器  : $$serverid"
           echo "=========================================="
+          [ "$$ip" = "172.28.5.99" ] || { echo "期望 172.28.5.99，实际 $$ip"; exit 1; }
         }
         exit 0
         HOOK
         chmod +x /tmp/hook
         udhcpc -i eth0 -s /tmp/hook -n -q -t 8 -T 2 -f -x hostname:fixed-client
-        echo "客户端结束，退出码 $$?"
+        rc=$$?
+        echo "客户端结束，退出码 $$rc"
+        exit $$rc
 
   # ---- 注册系统服务的成功路径 ----
   #

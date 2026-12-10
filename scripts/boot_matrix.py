@@ -29,15 +29,17 @@ MAGIC = b"\x63\x82\x53\x63"
 PXE_VENDOR = b"PXEClient:Arch:00007:UNDI:003000"
 HTTP_VENDOR = b"HTTPClient:Arch:00016:UNDI:003000"
 
+HTTP_BOOT_URL = os.environ.get("LESSOR_HTTP_BOOT_URL", f"http://{SRV_IP}/boot.efi").encode("ascii")
+IPXE_URL = os.environ.get("LESSOR_IPXE_URL", f"http://{SRV_IP}/boot.ipxe").encode("ascii")
+
 # (用例名, option 60, option 77, 期望的 option 67, 期望应答里的 option 60)
 CASES = [
     ("普通客户端", None, None, b"bootx64.efi", None),
     ("PXE 固件", PXE_VENDOR, None, b"bootx64.efi", None),
-    ("HTTP Boot 固件", HTTP_VENDOR, None, b"http://192.168.88.1/boot.efi", b"HTTPClient"),
+    ("HTTP Boot 固件", HTTP_VENDOR, None, HTTP_BOOT_URL, b"HTTPClient"),
     # iPXE 同时发 option 60 = PXEClient，只按 60 判会把它当固件 —— 无限自举
-    ("iPXE（裸串）", PXE_VENDOR, b"iPXE", b"http://192.168.88.1/boot.ipxe", None),
-    ("iPXE（长度前缀）", PXE_VENDOR, bytes([4]) + b"iPXE",
-     b"http://192.168.88.1/boot.ipxe", None),
+    ("iPXE（裸串）", PXE_VENDOR, b"iPXE", IPXE_URL, None),
+    ("iPXE（长度前缀）", PXE_VENDOR, bytes([4]) + b"iPXE", IPXE_URL, None),
 ]
 
 

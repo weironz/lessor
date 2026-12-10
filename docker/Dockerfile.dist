@@ -26,8 +26,7 @@ COPY lessor-netcfg /usr/local/bin/lessor-netcfg
 # 必须用 --network host —— DHCP 靠广播工作，NAT 过不去。
 EXPOSE 67/udp 8080/tcp
 
-# 默认只听本机的管理接口不适合容器（外面就访问不到了），所以这里显式放开。
-# 这是管理接口，别直接暴露到不可信网络上。
+# 默认打印帮助；容器部署请显式传入 --http 0.0.0.0:8080（配合 --token）或使用 docker/compose.prod.yml。
 ENTRYPOINT ["/usr/local/bin/lessord"]
 CMD ["--help"]
 

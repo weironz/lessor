@@ -4,7 +4,6 @@ import asyncio
 import json
 import socket
 import struct
-import subprocess
 import sys
 import urllib.request
 
@@ -40,7 +39,8 @@ def build(msg_type, requested=None, server_id=None):
         MAC.ljust(16, b"\x00"), b"", b"",
     ) + MAGIC
     pkt += bytes([53, 1, msg_type])
-    pkt += bytes([12, 6]) + b"bmc-99"          # option 12 主机名
+    host_bytes = EXPECT_HOST.encode("ascii")
+    pkt += bytes([12, len(host_bytes)]) + host_bytes  # option 12 主机名
     if requested:
         pkt += bytes([50, 4]) + socket.inet_aton(requested)
     if server_id:

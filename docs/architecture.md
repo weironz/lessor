@@ -6,8 +6,8 @@
 | | |
 | --- | --- |
 | 语言 | Rust 2024（`rust-version = 1.85`） |
-| 构成 | 4 个 crate + 桌面外壳 + 前端，核心约 4.7k 行 |
-| 测试 | 129 个，另有 5 种真实客户端验证 |
+| 构成 | 5 个 crate（`lessor-core` / `lessor-net` / `discovery` / `lessord` / `lessorctl`）+ 桌面外壳 + 前端 |
+| 测试 | 单元、协议状态机、API/SQLite 契约集成测试，另有 5 种真实客户端验证 |
 
 ## 整体形状
 
@@ -39,23 +39,26 @@ DHCP 的难点不在收发包，而在状态机 —— 租约什么时候算过�
 │    作用域 / 租约 / 实时日志 / 设备发现。接口地址全是相对路径
 └──────────────┬──────────────
                │ 构建产物由 rust-embed 打进二进制
-┌─ crates/lessord ─┴────────── 服务进程（tokio · axum · 1304 行）
-│    UDP 67 收发循环与 HTTP 接口同进程。socket / 时钟 / 日志 / 事件广播
-│    dhcp · api · state · config · ui · main
+┌─ crates/lessord ─┴────────── 服务进程（tokio · axum）
+│    UDP 67 收发循环与 HTTP 接口同进程。socket / 时钟 / 日志 / 事件广播 / SQLite / 引导文件服务
+│    dhcp · api · state · config · sqlite · boot · conflict · health · link_watch · capture · service · ui · main
 └──────────────┬──────────────
                │ 传入报文 + 当前时间
-┌─ crates/lessor-core ─┴────── 协议核心（无 IO · 无 async · 2052 行）
+┌─ crates/lessor-core ─┴────── 协议核心（无 IO · 无 async）
 │    地址池、租约状态机、报文决策。三平台共用
 │    addr · scope · lease · store · server
 └─────────────────────────────
 
-┌─ crates/lessor-net ───────── 平台层（704 行）
+┌─ crates/lessor-net ───────── 平台层
 │    网卡枚举纯 Rust 三平台共用；地址配置各走各的系统命令
 │    附带 lessor-netcfg 可执行程序
 └─────────────────────────────
-┌─ crates/discovery ────────── 设备发现（682 行）
-│    找已经配了静态 IP、不会来要地址的机器
-│    rmcp · neighbor · lib
+┌─ crates/discovery ────────── 设备发现与在线探测
+│    找已经配了静态 IP 的机器，并对已有租约做在线探测
+│    rmcp · neighbor · probe · lib
+└─────────────────────────────
+┌─ crates/lessorctl ────────── 命令行客户端
+│    面向脚本/自动化的设备查询与等待（调用 /api/v1/*）
 └─────────────────────────────
 ```
 
@@ -67,7 +70,7 @@ DHCP 的难点不在收发包，而在状态机 —— 租约什么时候算过�
 一台 BMC 插上网线之后，从广播到拿到地址：
 
 1. **收包**（`lessord::dhcp`）—— 每个监听器一个 tokio 任务，持有**一个**收发共用的 socket。
-2. **解码**（`dhcproto`）—— 解不出来就记 debug 日志丢弃。网络上什么都有，
+2. **解码**（`dhcproto`）—— 解不出来就记 warn 日志（附原始字节十六进制）并丢弃。网络上什么都有，
    不能因为一个畸形包退出循环。
 3. **选作用域**（`ServerConfig::select_scope`）—— 直连按收包网卡的本机地址选，
    经中继按 `giaddr` 选，单播续租按 `ciaddr` 选。已启用的作用域网段必须互不重叠。
@@ -84,7 +87,7 @@ DHCP 的难点不在收发包，而在状态机 —— 租约什么时候算过�
 
 | 位置 | 选了什么 | 为什么 |
 | --- | --- | --- |
-| 报文编解码 | `dhcproto 0.14` | 只用它做字节层。分配优先级、租约生命周期、应答决策是本项目自己实现的 |
+| 报文编解码 | `dhcproto 0.15` | 只用它做字节层。分配优先级、租约生命周期、应答决策是本项目自己实现的 |
 | 异步运行时 | `tokio 1` | UDP 循环、HTTP 接口、租约回收三个任务同进程 |
 | HTTP / WS | `axum 0.8` | 与 tokio 同栈，WebSocket 直接可用 |
 | socket 控制 | `socket2 0.5` | 需要 `SO_REUSEADDR`、`SO_BROADCAST`、`SO_BINDTODEVICE`，标准库给不了 |
@@ -100,8 +103,7 @@ DHCP 的难点不在收发包，而在状态机 —— 租约什么时候算过�
 没有基于 [dora](https://github.com/bluecatengineering/dora) 改 —— 它全仓库搜不到 `windows`
 或 `target_os`，依赖 `unix-udp-sock` 和 `pnet`，没有 Windows 支持，而三平台正是本项目存在的理由。
 
-没有用数据库。`LeaseStore` 是个 trait，当前实现是内存版；要持久化就在上层加一个 sqlite 实现，
-核心不用动。
+没有引入外部重型数据库服务。`LeaseStore` 是个 trait，支持内存版与嵌入式 SQLite（`rusqlite` bundled，开启 `--lease-db` 即持久化），核心协议层无需感知存储实现。
 
 没有做前后端分离。界面是服务的一部分，跟着服务走 —— 见下。
 
@@ -130,12 +132,10 @@ cargo build --release                   # 再这个
 1. 启动先探测 lessord。**已经在跑就只当客户端**（装成了系统服务、
    或跑在机房另一台机器上，`LESSOR_URL` 可指过去）—— 标准服务器场景
    完全不受影响，桌面端不碰别人的进程。
-2. 没在跑 → 回退页给一个"启动本机实例"的表单，选网卡后把随包自带的
-   lessord 作为子进程拉起。
+2. 没在跑 → 静默拉起随包自带的 `lessord` 子进程（附带 `--serve-empty`、`--config <app_data_dir>/lessor.json` 和 `--lease-db <app_data_dir>/leases.sqlite3`），直接进入 Web 界面配置作用域，配置和租约默认持久化在应用数据目录中。
 
 所以"自包含"不是架构层面的：架构上服务始终独立，桌面端只是多了一个便利的
-启动器。拉起的实例明确是**临时的现场实例**，不冒充系统服务 —— 这和当前
-"租约只在内存里"的边界也是一致的。
+启动器与更新外壳。
 
 子进程的清理有两道保险，因为留下一个没人管、还在发地址的 DHCP 服务器
 比服务没起来更麻烦：
@@ -151,14 +151,28 @@ cargo build --release                   # 再这个
 ### 接口
 
 ```
-GET    /api/state                   作用域、容量、已用、监听器
-GET    /api/leases                  全部租约
-DELETE /api/leases/{scope_id}/{ip}  撤销一条租约
-GET    /api/interfaces              本机网卡
-POST   /api/discover                扫描静态 IP 设备
-GET    /api/events                  WebSocket，逐报文推送处理结果
-GET    /healthz                     HTTP 进程存活检查
-GET    /readyz                      DHCP 就绪检查，返回 200 或 503 及 JSON 明细
+GET    /api/state                            作用域、容量、已用、监听器、设置
+GET    /api/logs                             结构化 DHCP 事务日志（支持 mac/scopeId/limit）
+GET    /api/leases                           全部租约（含在线探测状态）
+DELETE /api/leases                           批量清理租约（支持 scopeId / offlineOnly）
+POST   /api/leases/probe                     并发探测已有租约在线状态
+DELETE /api/leases/{scope_id}/{ip}           撤销一条租约
+GET    /api/scopes                           列出全部作用域
+POST   /api/scopes                           新建作用域
+GET/PATCH/DELETE /api/scopes/{id}            查询 / 修改 / 删除作用域
+GET/POST /api/scopes/{id}/reservations       查询 / 新增静态保留
+PATCH/DELETE /api/scopes/{id}/reservations/{client}  修改 / 删除静态保留
+GET/PATCH /api/scopes/{id}/boot/http-url     读写 httpUrl（支持 expected CAS 校验）
+GET    /api/interfaces                       本机网卡
+PATCH  /api/settings                         更新发现策略
+POST   /api/discover                         按 CIDR 扫描静态 IP 设备
+GET    /api/v1/devices                       聚合读取已扫描作用域的设备缓存
+GET    /api/v1/lease-candidates              供自动化使用的活跃租约候选列表
+POST/GET /api/v1/scopes/{id}/{discover,devices}  按作用域触发 / 读取设备发现
+GET    /api/events                           WebSocket，逐报文与状态变更推送
+GET    /healthz                              HTTP 进程存活检查
+GET    /readyz                               DHCP 就绪检查，返回 200 或 503 及 JSON 明细
+GET    /metrics                              Prometheus 文本指标
 ```
 
 默认只听 `127.0.0.1:8080` —— 这是管理接口，不该暴露到网络上。
@@ -222,12 +236,12 @@ socket 上，静默丢失。
 
 ## 测试策略
 
-178 个测试分三档，覆盖三种不同的失败方式。
+测试分三档，覆盖三种不同的失败方式。
 
 | 档次 | 怎么测 | 能抓到什么 |
 | --- | --- | --- |
-| 协议行为（49 条） | 构造报文与时间，直接调 `handle()` | RFC 2131 的每条规则：NAK 条件、占位、隔离、续租、中继 |
-| 单元（其余） | 各 crate 内部 | 地址运算、配置校验、socket 绑定端口、CJK 对齐、TFTP 分块与重传 |
+| 协议行为（`decision.rs`） | 构造报文与时间，直接调 `handle()` | RFC 2131 的每条规则：NAK 条件、占位、隔离、续租、中继、保留接管、引导策略 |
+| 单元与契约测试 | 各 crate 内部与 `lessord` API/SQLite 契约 | 地址运算、配置校验、socket 绑定端口、CJK 对齐、TFTP 分块与重传、HTTP API 与 SQLite 原子性 |
 | 真实客户端 | docker + 虚拟机，走真的线 | 规范之外的怪癖 |
 
 五种真实客户端：
@@ -254,8 +268,8 @@ socket 上，静默丢失。
 | DHCPv6 | 未做，当前只处理 IPv4 |
 | 按架构分发引导文件 | 未做。需要读 option 93，目前只匹配 option 60 的字符串前缀 |
 | iPXE 的 option 77 路由 | 只认 `iPXE`，不支持自定义 user class 分流 |
-| WebSocket 事件 | 不带 `vendor_class`，实时日志里看不到设备类型 |
-| 界面上的引导配置 | 只读展示，编辑要走 API —— 四个字段一起填才完整，单个输入框容易改坏 |
+| WebSocket 事件与日志 | `PacketEvent` 与 `/api/logs` 均携带 `vendorClass`，实时日志与租约表可直接识别设备阶段 |
+| 界面上的引导配置 | 作用域引导策略（`bootPolicy`）和单机保留覆盖（禁网启 / `httpUrl`）可在界面编辑；作用域完整引导参数以摘要展示，改写走 API 或 `--boot-dir` |
 | macOS 收包隔离 | 做不到，启动时告警。这是平台限制，不是欠账 |
 | 桌面端自带实例 | 仅 Windows 验证过强杀兜底（Job Object）；Linux/macOS 上强杀外壳会残留子进程 |
-| 成熟度 | 已发布到 v0.0.10，协议路径被真实客户端验证，但还没有长期生产运行记录 |
+| 成熟度 | 已发布到 v0.0.11，协议路径被真实客户端验证，但还没有长期生产运行记录 |

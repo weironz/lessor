@@ -91,7 +91,10 @@ for name, mtype, want in (("DISCOVER", 1, 2), ("REQUEST", 3, 5)):
     # 掩码/网关/DNS/租期都可能没配 —— 服务端不配就不发是对的行为，
     # 脚本不该因此崩掉（曾经无条件读 option 3，没配 --router 时 KeyError）
     def addr(code):
-        return socket.inet_ntoa(hit[code]) if code in hit else "-"
+        if code not in hit:
+            return "-"
+        raw = hit[code]
+        return ",".join(socket.inet_ntoa(raw[i:i + 4]) for i in range(0, len(raw), 4))
 
     lease = f"{struct.unpack('!I', hit[51])[0]}s" if 51 in hit else "-"
     print(

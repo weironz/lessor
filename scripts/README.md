@@ -1,7 +1,6 @@
 # 手工验证脚本
 
-`lessord` 还没有集成测试（要真实 socket），这两个脚本用来在改完之后
-快速确认端到端没坏。都用高位端口 —— 不是因为低位端口需要提权
+`scripts/` 提供一组真实 UDP/HTTP/TFTP/中继辅助脚本（`fake_client.py`、`fake_relay.py`、`e2e_check.py`、`boot_matrix.py`、`load_test.py`、`tftpd.py`、`vm_console.py` 以及 `install.sh` / `install.ps1`），用于在改动后对真实端口快速做端到端核验。测试脚本默认都用高位端口 —— 不是因为低位端口需要提权
 （Windows 上不需要，Linux 上给 `lessord` 设了 `cap_net_bind_service`
 之后也不需要），而是为了不和机器上已有的 DHCP 服务撞车。
 
@@ -20,7 +19,7 @@ cargo run -p lessord -- \
 
 ## 环境变量
 
-两个脚本的默认值对应上面那条命令。换子网或换端口跑的时候用环境变量覆盖，
+`fake_client.py`、`e2e_check.py`、`boot_matrix.py` 等脚本的默认值对应上面那条命令。换子网或换端口跑的时候用环境变量覆盖，
 不要改脚本里的常量：
 
 | 变量 | 默认值 | 说明 |

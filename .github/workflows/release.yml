@@ -32,10 +32,12 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME#v}"
           cargo_ver=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
+          tauri_cargo_ver=$(grep -m1 '^version' ui/src-tauri/Cargo.toml | sed 's/.*"\(.*\)"/\1/')
+          pkg_ver=$(grep -m1 '"version"' ui/package.json | sed 's/.*: "\(.*\)".*/\1/')
           tauri_ver=$(grep -m1 '"version"' ui/src-tauri/tauri.conf.json | sed 's/.*: "\(.*\)".*/\1/')
-          echo "tag=$tag cargo=$cargo_ver tauri=$tauri_ver"
-          [ "$tag" = "$cargo_ver" ] && [ "$tag" = "$tauri_ver" ] || {
-            echo "::error::标签 v$tag 和仓库里的版本号对不上"; exit 1; }
+          echo "tag=$tag cargo=$cargo_ver tauri_cargo=$tauri_cargo_ver pkg=$pkg_ver tauri=$tauri_ver"
+          [ "$tag" = "$cargo_ver" ] && [ "$tag" = "$tauri_cargo_ver" ] && [ "$tag" = "$pkg_ver" ] && [ "$tag" = "$tauri_ver" ] || {
+            echo "::error::标签 v$tag 和仓库里的四处版本号对不上"; exit 1; }
 
       # 公钥还是占位符的话，更新包能打出来、也能签，但装到用户机器上会因为
       # 公钥对不上被拒 —— 发布看着成功，自动更新其实是坏的。在这里拦住。
@@ -149,10 +151,10 @@ jobs:
       # 文件名必须带 target triple —— Tauri 按这个规则找。
       # 注意顺序：tauri.conf.json 里声明了 externalBin，文件不在的话
       # 构建脚本直接失败，所以这一步必须排在 tauri build 之前。
-      - name: 准备 sidecar
+      - name: 准备 sidecar 与 CLI 二进制
         shell: bash
         run: |
-          cargo build --release -p lessord
+          cargo build --release -p lessord -p lessor-net -p lessorctl
           mkdir -p ui/src-tauri/binaries
           cp target/release/lessord.exe ui/src-tauri/binaries/lessord-x86_64-pc-windows-msvc.exe
 
@@ -189,21 +191,10 @@ jobs:
           done
         shell: bash
 
-      # 更新用的签名文件跟着安装程序一起发。桌面端下载安装程序之后，
-      # 用配置里的公钥验这份签名，对不上就拒装。
-      - name: 收集更新包与签名
-        shell: bash
-        run: |
-          mkdir -p updater
-          cp ui/src-tauri/target/release/bundle/nsis/*-setup.exe updater/
-          cp ui/src-tauri/target/release/bundle/nsis/*-setup.exe.sig updater/
-          ls -la updater/
-
       - name: Windows 命令行压缩包
         shell: bash
         run: |
           v="${GITHUB_REF_NAME#v}"
-          cargo build --release -p lessor-net -p lessorctl
           mkdir -p out/cli
           cp ./target/release/lessord.exe ./target/release/lessor-netcfg.exe \
             ./target/release/lessorctl.exe out/cli/
@@ -287,10 +278,14 @@ jobs:
       # 扫不出前端的漏洞还以为是干净的。
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: ui/package.json
+          bun-version-file: src/ui/package.json
       - name: 给 SBOM 备一份 syft 认得的前端清单
         working-directory: src/ui
         run: bun install --frozen-lockfile --yarn
+
+      - name: 解析镜像版本号
+        id: ver
+        run: echo "v=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: 生成 SBOM
         uses: anchore/sbom-action@v0
@@ -317,8 +312,8 @@ jobs:
             ## 镜像
 
             ```
-            docker pull willdockerhub/lessord:${{ github.ref_name }}
-            docker pull registry.cn-shenzhen.aliyuncs.com/willspace/lessord:${{ github.ref_name }}
+            docker pull willdockerhub/lessord:${{ steps.ver.outputs.v }}
+            docker pull registry.cn-shenzhen.aliyuncs.com/willspace/lessord:${{ steps.ver.outputs.v }}
             ```
 
             容器里发 DHCP 要 `--network host`（广播过不了 NAT）；管理接口记得

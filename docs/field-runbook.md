@@ -85,19 +85,7 @@ New-NetFirewallRule -DisplayName lessord -Direction Inbound -Protocol UDP -Local
 ### 网卡被拔了 / USB 网卡松了
 
 lessord 不会死，也不会继续拿一个已经失效的地址去应答（那会让客户端
-拿到租约却续不上，比直接停掉更糟）。日志和界面上会看到：
-
-```
-本机上找不到这个地址了（网卡被拔掉或被禁用？）—— 停止应答，等它回来
-```
-
-插回去，最多 3 秒后自动恢复：
-
-```
-地址回来了，重新开始监听
-```
-
-不用重启服务。
+拿到租约却续不上，比直接停掉更糟）。日志里会看到监听器出错并退避重试（含 `本机没有监听地址 <IP>`），网卡插回后自动重新绑定并打印 `开始监听`，不用重启服务。
 
 ### 这个网段已经有别的 DHCP 了
 
@@ -123,14 +111,11 @@ lessord 不会死，也不会继续拿一个已经失效的地址去应答（那
 
 ### 要给 PXE / 网络引导用
 
-加 `--boot-file` / `--next-server`。三类引导客户端（PXE 固件、UEFI HTTP Boot、
-iPXE）各有各的参数和坑，见 [pxe-client-identification.md](pxe-client-identification.md)
-和 [debugging-pxe.md](debugging-pxe.md)。
+推荐直接加 `--boot-dir <目录>` 启用内置只读 TFTP + HTTP 引导文件服务（详见 [boot-server.md](boot-server.md)），也可单独用 `--boot-file` / `--next-server` / `--http-boot-url` / `--ipxe-url` 指向外部引导服务器。三类引导客户端（PXE 固件、UEFI HTTP Boot、iPXE）各有各的参数和坑，见 [pxe-client-identification.md](pxe-client-identification.md) 和 [debugging-pxe.md](debugging-pxe.md)。
 
 ### 要把某台机器钉死到固定地址
 
-界面上"作用域 → 静态保留"，填 MAC 和地址。加保留时会顶掉压在该地址上的
-他人动态租约，不用先去撤租约。
+界面上"作用域 → 静态保留"，填 MAC 和地址。保留地址可位于动态池之外（只要在子网内且合法）；若该地址当前正被**其他客户端**的有效租约占用或处于冲突隔离期，接口会拒绝创建，需先撤销对应租约或等其到期（同 MAC 切换 Option 61 的租约则可直接创建并平滑接管）。
 
 ## 远程做这件事（Tailscale / VPN）
 

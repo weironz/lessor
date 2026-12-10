@@ -5,5 +5,8 @@
 
 # 同理：容器里读的配置和 Dockerfile
 Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+*.Dockerfile text eol=lf
+.env.example text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf

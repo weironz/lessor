@@ -26,13 +26,14 @@
 
 ## 状态
 
-已发布到 v0.0.10，桌面端、常驻服务、中继与网络引导都在实际使用中。
+已发布到 v0.0.11，桌面端、常驻服务、中继与网络引导都在实际使用中。
 还没有生产环境长期运行记录，接口与配置格式在 1.0 之前仍可能变。
 
 - [x] `lessor-core` —— 地址池、租约状态机、报文决策
 - [x] `lessord` —— tokio UDP 循环 + axum HTTP/WebSocket
 - [x] `lessor-net` —— 网卡枚举与地址配置
 - [x] `discovery` —— 发现已配置静态 IP 的设备
+- [x] `lessorctl` —— 面向脚本与自动化的命令行客户端
 - [x] Web UI —— Svelte + Vite，打包进二进制
 - [x] 桌面端 —— Tauri 套同一份 UI
 - [x] 自带引导文件服务 —— `--boot-dir` 起只读 TFTP + HTTP，装机不再需要外部服务器
@@ -40,7 +41,7 @@
 路线图见 [ROADMAP.md](ROADMAP.md)，版本变更见 [CHANGELOG.md](CHANGELOG.md)，
 已完成里程碑的验收证据见 [ROADMAP-done.md](ROADMAP-done.md)。
 
-共 178 个测试。已用五种真实客户端验证过：
+已覆盖全工作区单元与集成测试，并已用五种真实客户端验证过：
 
 | 客户端 | 验到哪一步 |
 | --- | --- |
@@ -303,8 +304,9 @@ lessor-core/     纯逻辑，无 IO、无 async、不读时钟 —— 三平台�
 lessor-net/      平台层：网卡枚举（纯 Rust，三平台共用）
                  + 地址配置（netsh / ip / ifconfig，唯一需要特权的地方）
                  附带 lessor-netcfg 可执行程序
-discovery/       静态 IP 设备发现（IPv6 组播 / RMCP / 邻居表）
+discovery/       静态 IP 设备发现与在线探测（RMCP / UDP 探测 / 邻居表）
 lessord/         tokio + axum，UDP 67 与 HTTP API 同进程
+lessorctl/       面向脚本与自动化的只读/等待命令行客户端
 ui/              一套前端，Web 与桌面复用
 ui/src-tauri/    桌面外壳。纯客户端，零特权 —— 加载的就是 lessord
                  提供的那份界面，因此前端只有一套代码、一套接口

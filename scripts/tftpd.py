@@ -1,8 +1,7 @@
 """临时 TFTP 服务器，只为验证 PXE 链路走不走得通。只读，只实现 RRQ。
 
-lessor 本身**不提供 TFTP**，它只负责用 DHCP 把 next-server 和引导文件名
-告诉客户端。这个脚本是用来验证那条信息确实被固件用上了 ——
-看到 RRQ 进来，就证明 DHCP 那一段完全成立。
+注：lessord 自 v0.0.11 起已通过 `--boot-dir` 内置只读 TFTP + HTTP 引导文件服务，
+现场部署直接用 `--boot-dir` 即可；本脚本仅留作独立调试或对照验证。
 
     python scripts/tftpd.py <根目录> [绑定地址]
 
@@ -53,7 +52,8 @@ while True:
         s.close()
         continue
 
-    data = open(path, "rb").read()
+    with open(path, "rb") as f:
+        data = f.read()
     blksize = 512
     ack = {}
     if "blksize" in opts:

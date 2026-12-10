@@ -60,6 +60,8 @@ app: kill
 
 [doc("只起 lessord，用浏览器看界面（不碰桌面壳）")]
 serve addr="192.168.233.1" pool="192.168.233.100-192.168.233.110": kill
+    cd ui && bun run build
+    cargo build --release -p lessord
     @echo "界面 http://127.0.0.1:8099  DHCP 在 6767 端口（非标准，不会打扰真实客户端）"
     ./target/release/lessord{{exe}} --listen {{addr}} --prefix 24 --pool {{pool}} \
         --dhcp-port 6767 --client-port 6768 --http 127.0.0.1:8099 --open
@@ -83,7 +85,7 @@ kill:
     @if command -v powershell >/dev/null 2>&1; then \
         powershell -NoProfile -Command 'foreach ($p in (Get-Process lessor-desktop,lessor -ErrorAction SilentlyContinue)) { Write-Host "==> 关闭桌面端 $($p.ProcessName) (PID $($p.Id)) $($p.Path)"; $null = $p.CloseMainWindow(); if (-not $p.WaitForExit(5000)) { Write-Host "    未在 5 秒内退出，强制停止"; Stop-Process -Id $p.Id -Force; $null = $p.WaitForExit(3000) } }; foreach ($p in (Get-Process lessord -ErrorAction SilentlyContinue)) { Write-Host "==> 停掉服务端 lessord (PID $($p.Id)) $($p.Path)"; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $null = $p.WaitForExit(5000) }; exit 0'; \
     else \
-        pkill -f 'lessor-desktop|lessord|lessor' || true; \
+        pkill -x 'lessor-desktop|lessord' || true; \
     fi
 
 # ---------------------------------------------------------------- 检查
@@ -158,6 +160,7 @@ version v:
     sed -i 's/^version = "[0-9.]*"/version = "{{v}}"/' Cargo.toml ui/src-tauri/Cargo.toml
     sed -i 's/"version": "[0-9.]*"/"version": "{{v}}"/' ui/package.json ui/src-tauri/tauri.conf.json
     cargo update -w
+    cargo update -w --manifest-path ui/src-tauri/Cargo.toml
     @grep -Hn 'version' Cargo.toml ui/package.json ui/src-tauri/Cargo.toml ui/src-tauri/tauri.conf.json | grep '{{v}}'
 
 [doc("看最近几次 CI / 发布跑得怎么样")]

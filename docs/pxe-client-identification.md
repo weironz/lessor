@@ -126,12 +126,9 @@ OFFER 和 ACK 两条路径都会写入（`server.rs`）。
 curl -s http://127.0.0.1:8080/api/leases | jq '.[] | {ip, vendorClass}'
 ```
 
-- **API** —— `/api/leases` 每条租约的 `vendorClass` 字段
-- **界面** —— 租约表的"设备类型"列（`ui/src/lib/Leases.svelte`）
-
-WebSocket 的报文事件（`PacketEvent`）**不带**这个字段 —— 实时日志里看不到
-设备类型，只能等租约落库后在租约表里看。想在事件流里直接认出 PXE 报文的话，
-这是个待补的口子。
+- **API** —— `/api/leases` 每条租约与 `/api/logs` 每条事务日志的 `vendorClass` 字段
+- **界面** —— 租约表的"设备类型 / vendorClass"列（`ui/src/lib/Leases.svelte`）及实时日志（`ui/src/lib/Events.svelte`）
+- **WebSocket** —— `PacketEvent` 同样携带 `vendorClass`，无需等租约落库即可在实时日志里直接认出 PXE / HTTP Boot 客户端
 
 代码里还有 `Lease::is_pxe()`，判据是"`vendor_class` 以 `PXEClient` 开头"。
 注意它和 `boot_client_of()` 不是一回事：`is_pxe()` 只看落库的 option 60，
@@ -270,8 +267,6 @@ boot.ipxe : 91 bytes [script]
 
 - **按架构分发引导文件**（BIOS 和 UEFI 混装的机房）需要读 option 93，
   lessor 只读 option 60 的字符串前缀，没把架构码解析出来。
-- **WebSocket 事件不带 `vendor_class`**，实时日志里看不到设备类型，
-  只有租约表有。
 
 ## 相关测试
 
