@@ -1,12 +1,13 @@
 <script>
   import { onMount } from 'svelte'
-  import { discoverScope, getDevices, getState } from './api.js'
+  import { discoverScope, fmtTime, getDevices } from './api.js'
 
-  let { target = null, settings = null } = $props()
+  let { scopes = [], target = null, settings = null, devicesVersion = 0 } = $props()
 
-  let scopes = $state([])
   let collections = $state([])
   let selectedScope = $state('')
+  let appliedTargetId = null
+  let reqSeq = 0
   let typeFilter = $state('')
   let runningScope = $state(null)
   let err = $state(null)
@@ -29,25 +30,39 @@
   const cachedScopeIds = $derived(new Set(collections.map((collection) => String(collection.scope.id))))
   const unscannedScopes = $derived(directScopes.filter((scope) => !cachedScopeIds.has(String(scope.id))))
 
+  // 仅在收到新 target 且该作用域仍存在时选中一次；若所选作用域已被删除/停用则自动重置
+  $effect(() => {
+    const validIds = new Set(directScopes.map((s) => String(s.id)))
+    if (selectedScope && !validIds.has(selectedScope)) {
+      selectedScope = ''
+    }
+    const targetId = target?.scopeId ? String(target.scopeId) : null
+    if (targetId && targetId !== appliedTargetId && validIds.has(targetId)) {
+      selectedScope = targetId
+      appliedTargetId = targetId
+    }
+  })
+
   async function loadCached() {
+    const seq = ++reqSeq
     try {
-      const [state, cached] = await Promise.all([
-        getState(),
-        getDevices({ kind: typeFilter || undefined }),
-      ])
-      scopes = state.scopes
+      const cached = await getDevices({ kind: typeFilter || undefined })
+      if (seq !== reqSeq) return
       collections = cached.data ?? []
-      if (target?.scopeId && !selectedScope) selectedScope = String(target.scopeId)
       err = null
     } catch (e) {
-      err = e.message
+      if (seq === reqSeq) err = e.message
     }
   }
 
-  onMount(() => {
+  $effect(() => {
+    void devicesVersion
     void loadCached()
-    // 页面留着时只刷新缓存；不会额外制造一轮网络扫描。
-    const timer = setInterval(() => void loadCached(), 15_000)
+  })
+
+  onMount(() => {
+    // 平时靠 WebSocket devicesChanged 驱动刷新，30 秒定时兜底；绝不触发网络扫描
+    const timer = setInterval(() => void loadCached(), 30_000)
     return () => clearInterval(timer)
   })
 
@@ -69,11 +84,6 @@
   function refreshSelected() {
     if (!selectedScope) return
     void scan(Number(selectedScope))
-  }
-
-  function fmtTime(unix) {
-    if (!unix) return '—'
-    return new Date(unix * 1000).toLocaleString('zh-CN', { hour12: false })
   }
 
   const VIA = { rmcp: 'IPMI 应答', probed: '探测发现', neighbor: '邻居表' }
@@ -158,21 +168,18 @@
             <td class="mono">{device.mac ?? '—'}</td>
             <td>
               {#if device.activeLease}
-                <span class="pill current">有效至 {fmtTime(device.lease?.expiresAt)}</span>
+                <span class="pill ok">有效至 {fmtTime(device.lease?.expiresAt)}</span>
                 <span class="muted">DHCP 已保留；未代表在线</span>
-              {:else if device.lease}
-                <span class="pill stale">非有效租约</span>
-                <span class="muted">不再由 DHCP 保留</span>
               {:else}
                 <span class="muted">无有效 DHCP 租约</span>
               {/if}
             </td>
             <td>
               {#if device.currentAddress}
-                <span class="pill current">最新发现地址</span>
+                <span class="pill ok">最新发现地址</span>
                 <span class="muted">{discoveryEvidence(device)}</span>
               {:else if device.kind === 'bmc'}
-                <span class="pill stale">历史发现地址</span>
+                <span class="pill warn">历史发现地址</span>
                 <span class="muted">当前 MAC 的更新地址见其他行</span>
               {:else}
                 <span class="muted">历史发现记录</span>
@@ -197,7 +204,7 @@
 
 <style>
   .intro { margin: 0 0 16px; max-width: 74ch; color: var(--ink-2); font-size: 13px; }
-  .relay-note { margin: 0 0 16px; padding: 9px 12px; color: #725100; background: var(--warn-bg); border: 1px solid var(--line); border-radius: 5px; font-size: 13px; line-height: 1.5; }
+  .relay-note { margin: 0 0 16px; padding: 9px 12px; color: var(--warn); background: var(--warn-bg); border: 1px solid var(--line); border-radius: 5px; font-size: 13px; line-height: 1.5; }
   .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; font-size: 13px; }
   label { display: flex; align-items: center; gap: 7px; color: var(--muted); }
   select { min-width: 190px; padding: 7px 9px; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 5px; }
@@ -208,7 +215,4 @@
   .hint { margin: 0 0 12px; padding: 9px 12px; color: var(--muted); background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); font-size: 13px; }
   .err { margin: 0 0 12px; padding: 8px 12px; background: var(--danger-bg); color: var(--danger); border-radius: var(--radius); font-size: 13px; }
   td .muted { display: block; margin-top: 2px; font-size: 11px; }
-  a { color: var(--accent); }
-  .pill.current { color: #17653e; border-color: #8fc9a6; background: #e6f5eb; }
-  .pill.stale { color: #74623c; border-color: #d8c889; background: #faf4dd; }
 </style>

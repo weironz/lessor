@@ -80,7 +80,7 @@ fn sidecar_path() -> Option<PathBuf> {
 #[cfg(windows)]
 mod jobkill {
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -109,6 +109,7 @@ mod jobkill {
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
             if ok == 0 {
+                CloseHandle(h);
                 None
             } else {
                 Some(Job(h))
@@ -209,6 +210,7 @@ fn spawn_local(app: &tauri::AppHandle, state: &LocalServer) -> Result<String, St
         }
         if Instant::now() > deadline {
             let _ = child.kill();
+            let _ = child.wait();
             return Err("等待服务就绪超时".into());
         }
         std::thread::sleep(Duration::from_millis(120));
@@ -251,7 +253,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![stop_local_server])
         .manage(LocalServer(Mutex::new(None)))
         .setup(|app| {
-            let configured = std::env::var("LESSOR_URL").ok();
+            let configured = std::env::var("LESSOR_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             let url = configured.clone().unwrap_or_else(|| DEFAULT_URL.to_owned());
 
             // 已经在跑就 attach；没在跑才自己拉一个起来。

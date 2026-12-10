@@ -64,6 +64,8 @@ body {
 
 h1, h2, h3 { margin: 0; font-weight: 600; }
 
+a { color: var(--accent); }
+
 button {
   font: inherit;
   font-size: 13px;

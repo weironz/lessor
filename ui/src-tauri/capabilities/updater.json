@@ -16,7 +16,6 @@
     "core:default",
     "updater:default",
     "process:allow-restart",
-    "core:event:default",
     "allow-stop-local-server"
   ]
 }

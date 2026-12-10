@@ -5,7 +5,9 @@
   let { scope, onchange } = $props()
 
   let items = $state([])
+  let loaded = $state(false)
   let loading = $state(false)
+  let listSeq = 0
   let client = $state('')
   let ip = $state('')
   let hostname = $state('')
@@ -14,14 +16,31 @@
   let busy = $state(false)
   let err = $state(null)
 
+  function bootOverrideLabel(boot) {
+    if (!boot) return null
+    if (boot.disabled) return { label: '禁网启', warn: true, title: '已显式禁用网启选项下发' }
+    const target = boot.httpUrl ?? boot.ipxeUrl ?? boot.filename ?? boot.nextServer ?? boot.serverName
+    if (!target) return null
+    return {
+      label: boot.httpUrl ? '自定义URL' : '自定义引导',
+      warn: false,
+      title: target,
+    }
+  }
+
   async function refreshList() {
+    const seq = ++listSeq
     loading = true
     try {
-      items = await getReservations(scope.id)
+      const next = await getReservations(scope.id)
+      if (seq !== listSeq) return
+      items = next
+      loaded = true
+      err = null
     } catch (e) {
-      err = e.message
+      if (seq === listSeq) err = e.message
     } finally {
-      loading = false
+      if (seq === listSeq) loading = false
     }
   }
 
@@ -94,21 +113,20 @@
 </script>
 
 <div class="box">
-  <p class="cnt">已有 {items.length || scope.reservations} 条保留</p>
-  {#if loading && items.length === 0}
+  <p class="cnt">已有 {loaded ? items.length : scope.reservations} 条保留</p>
+  {#if loading && !loaded}
     <p class="hint">加载保留列表中…</p>
   {:else if items.length > 0}
     <ul class="list">
       {#each items as item (`${item.client}-${item.ip}`)}
+        {@const bootBadge = bootOverrideLabel(item.boot)}
         <li>
           <span class="mono">{item.client}</span>
           <span class="mono">{item.ip}</span>
-          <span class="host" title={item.boot?.httpUrl ?? ''}>
+          <span class="host" title={bootBadge?.title ?? ''}>
             {item.hostname ?? '—'}
-            {#if item.boot?.disabled}
-              <span class="tag warn">禁网启</span>
-            {:else if item.boot?.httpUrl}
-              <span class="tag">自定义URL</span>
+            {#if bootBadge}
+              <span class="tag" class:warn={bootBadge.warn}>{bootBadge.label}</span>
             {/if}
           </span>
           <div class="item-acts">
@@ -147,7 +165,10 @@
     {/if}
     {#if err}<p class="err">{err}</p>{/if}
     <div class="row">
-      <button type="submit" disabled={busy || !client.trim() || !ip.trim()}>添加</button>
+      <button
+        type="submit"
+        disabled={busy || !client.trim() || !ip.trim() || (bootMode === 'httpUrl' && !bootHttpUrl.trim())}
+      >添加</button>
       <button type="button" class="ghost" disabled={busy || !client.trim()} onclick={() => remove()}>
         按 MAC 删除
       </button>
@@ -210,7 +231,7 @@
   }
   .tag.warn {
     background: var(--warn-bg);
-    color: #8a5a00;
+    color: var(--warn);
   }
   input,
   select {
@@ -241,5 +262,5 @@
   button:disabled { opacity: .5; cursor: default; }
   .hint { margin: 8px 0 0; font-size: 11.5px; color: var(--muted); }
   .hint code { font-size: 11px; }
-  .err { margin: 0 0 8px; font-size: 12.5px; color: #b3452f; }
+  .err { margin: 0 0 8px; font-size: 12.5px; color: var(--danger); }
 </style>

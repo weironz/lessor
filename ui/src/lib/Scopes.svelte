@@ -1,5 +1,12 @@
 <script>
-  import { deleteScope, fmtDuration, getInterfaces, patchScope } from './api.js'
+  import {
+    LINK_LABEL,
+    deleteScope,
+    fmtDuration,
+    getInterfaces,
+    patchScope,
+    suggestPool,
+  } from './api.js'
   import Reservations from './Reservations.svelte'
   import NewScope from './NewScope.svelte'
 
@@ -27,8 +34,6 @@
     httpOnly: '仅 HTTP Boot（忽略 PXE）',
     suppressPxeBoot: 'PXE 仅发 IP（仅 HTTP 引导）',
   }
-
-  const LINK_LABEL = { up: '已连接', down: '未插线' }
 
   const pct = (s) => (s.capacity === 0 ? 0 : Math.round((s.used / s.capacity) * 100))
 
@@ -88,38 +93,10 @@
     if (!s.viaRelay) void loadLocalAddrs()
   }
 
-  function suggestPoolFor(addr, prefix, prevStart, prevEnd) {
-    if (prefix < 24) return null
-    const base = addr.split('.').slice(0, 3).join('.')
-    const host = Number(addr.split('.')[3])
-    const lastOctet = (ip) => {
-      const m = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.(\d{1,3})$/.exec(ip?.trim() ?? '')
-      return m ? Number(m[1]) : null
-    }
-    const prevS = lastOctet(prevStart)
-    const prevE = lastOctet(prevEnd)
-    if (
-      prevS !== null &&
-      prevE !== null &&
-      prevS >= 1 &&
-      prevE <= 254 &&
-      prevS <= prevE &&
-      (host < prevS || host > prevE)
-    ) {
-      return { start: `${base}.${prevS}`, end: `${base}.${prevE}` }
-    }
-    const range = [
-      [2, 99],
-      [101, 199],
-      [200, 254],
-    ].find(([start, end]) => host < start || host > end)
-    return range ? { start: `${base}.${range[0]}`, end: `${base}.${range[1]}` } : null
-  }
-
   function onServerChange(s) {
     const picked = localAddrs.find((a) => a.key === draft.serverKey)
     if (!picked) return
-    const suggested = suggestPoolFor(picked.addr, picked.prefix, draft.poolStart, draft.poolEnd)
+    const suggested = suggestPool(picked.addr, picked.prefix, draft.poolStart, draft.poolEnd)
     if (suggested) {
       draft.poolStart = suggested.start
       draft.poolEnd = suggested.end
@@ -147,10 +124,6 @@
       leaseSecs,
       bootPolicy: draft.bootPolicy,
     }
-    if (!allowEmptyPool) {
-      body.poolStart = poolStart
-      body.poolEnd = poolEnd
-    }
     if (!s.viaRelay && draft.serverKey) {
       const [addr, prefixText] = draft.serverKey.split('/')
       const prefix = Number(prefixText)
@@ -158,6 +131,12 @@
         body.serverIp = addr
         body.prefix = prefix
       }
+    }
+    // 仅在地址池确实修改或切网段时下发 poolStart/poolEnd，避免修改其他字段时悄悄覆盖多地址池配置
+    const poolChanged = poolStart !== (s.poolStart ?? '') || poolEnd !== (s.poolEnd ?? '')
+    if (!allowEmptyPool && (poolChanged || body.serverIp !== undefined)) {
+      body.poolStart = poolStart
+      body.poolEnd = poolEnd
     }
     run(s.id, async () => {
       await patchScope(s.id, body)
@@ -173,8 +152,11 @@
     compact
     oncreated={(target) => {
       adding = false
-      onchange?.()
-      oncreated?.(target)
+      if (oncreated) {
+        oncreated(target)
+      } else {
+        onchange?.()
+      }
     }}
     oncancel={() => (adding = false)}
   />
@@ -252,7 +234,17 @@
           <button class="link" onclick={() => (editing === s.id ? (editing = null) : beginEdit(s))}>
             {editing === s.id ? '收起编辑' : '编辑'}
           </button>
-          <button class="link" onclick={() => (managing = managing === s.id ? null : s.id)}>
+          <button
+            class="link"
+            onclick={() => {
+              if (managing === s.id) {
+                managing = null
+              } else {
+                editing = null
+                managing = s.id
+              }
+            }}
+          >
             {managing === s.id ? '收起保留' : '静态保留'}
           </button>
           {#if confirming === s.id}
@@ -420,7 +412,7 @@
     cursor: pointer;
   }
   .link:hover { text-decoration: underline; }
-  .link.danger { color: #b3452f; }
+  .link.danger { color: var(--danger); }
   .link:disabled { opacity: .5; cursor: default; }
   .confirm { display: flex; align-items: center; gap: 8px; color: var(--muted); }
   .head button.pill {
@@ -431,8 +423,8 @@
     margin: 0 0 14px;
     padding: 9px 12px;
     font-size: 13px;
-    color: #b3452f;
-    background: var(--panel);
+    color: var(--danger);
+    background: var(--danger-bg);
     border: 1px solid var(--line);
     border-radius: var(--radius);
   }
@@ -453,7 +445,7 @@
   .stale {
     margin: -2px 0 12px;
     padding: 8px 10px;
-    color: #8a5a00;
+    color: var(--warn);
     background: var(--warn-bg);
     border: 1px solid var(--line);
     border-radius: 5px;
@@ -476,7 +468,7 @@
   }
   .editor .chip:hover { border-color: var(--accent); color: var(--accent); }
   .editor .hint { margin: 2px 0 10px; font-size: 11.5px; color: var(--muted); line-height: 1.4; }
-  .editor .warn-text { color: #8a5a00; }
+  .editor .warn-text { color: var(--warn); }
   .editor button {
     padding: 6px 10px; font: inherit; font-size: 12.5px; color: #fff;
     background: var(--accent); border: 1px solid var(--accent); border-radius: 4px; cursor: pointer;

@@ -10,10 +10,10 @@ export default defineConfig({
   build: { outDir: 'dist', emptyOutDir: true, target: 'es2022' },
   server: {
     proxy: {
-      '/api/events': { target: backend.replace(/^http/, 'ws'), ws: true },
-      '/api': backend,
-      '/healthz': backend,
-      '/readyz': backend,
+      '/api/events': { target: backend.replace(/^http/, 'ws'), ws: true, changeOrigin: true },
+      '/api': { target: backend, changeOrigin: true },
+      '/healthz': { target: backend, changeOrigin: true },
+      '/readyz': { target: backend, changeOrigin: true },
     },
   },
 })

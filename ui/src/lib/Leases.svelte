@@ -225,7 +225,7 @@
             <th>状态</th>
             <th>最近活跃</th>
             <th>剩余</th>
-            <th>vendorClass</th>
+            <th>设备类型 / vendorClass</th>
             <th></th>
           </tr>
         </thead>

@@ -68,13 +68,15 @@
   const busy = $derived(['stopping', 'downloading', 'installing'].includes(phase))
 </script>
 
+<svelte:window onkeydown={(e) => e.key === 'Escape' && !busy && onclose()} />
+
 <div
   class="scrim"
   role="button"
   tabindex="0"
   aria-label="关闭"
   onclick={() => !busy && onclose()}
-  onkeydown={(e) => e.key === 'Escape' && !busy && onclose()}
+  onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && !busy && onclose()}
 ></div>
 
 <div class="panel" role="dialog" aria-label="关于 lessor">

@@ -35,7 +35,7 @@
         </tr>
       </thead>
       <tbody>
-        {#each packets as p, i (`${p.at}-${i}-${p.client}`)}
+        {#each packets as p, i (p._id ?? `${p.at}-${i}-${p.client}`)}
           <tr>
             <td class="mono muted">{fmtClock(p.at)}</td>
             <!--

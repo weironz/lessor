@@ -18,14 +18,21 @@
     }
   })
 
+  const validInterval = $derived(
+    Number.isInteger(Number(intervalMins)) &&
+      Number(intervalMins) >= 5 &&
+      Number(intervalMins) <= 1440,
+  )
+
   async function save() {
     busy = true
     err = null
     try {
-      await patchSettings({
-        discoveryMode: mode,
-        discoveryIntervalSecs: Number(intervalMins) * 60,
-      })
+      const body = { discoveryMode: mode }
+      if (mode === 'periodic') {
+        body.discoveryIntervalSecs = Number(intervalMins) * 60
+      }
+      await patchSettings(body)
       onchange?.()
     } catch (e) {
       err = e.message
@@ -57,7 +64,7 @@
   {/if}
 
   {#if err}<p class="err">{err}</p>{/if}
-  <button onclick={save} disabled={busy || (mode === 'periodic' && (intervalMins < 5 || intervalMins > 1440))}>
+  <button onclick={save} disabled={busy || (mode === 'periodic' && !validInterval)}>
     {busy ? '保存中…' : '保存设置'}
   </button>
 </section>
@@ -78,5 +85,5 @@
   button { margin-top: 8px; padding: 8px 12px; font: inherit; color: #fff; background: var(--accent); border: 1px solid var(--accent); border-radius: 5px; cursor: pointer; }
   button:disabled { opacity: .55; cursor: default; }
   .err { color: var(--danger); font-size: 13px; }
-  .safety { border-left: 3px solid #b47a17; }
+  .safety { border-left: 3px solid var(--warn); }
 </style>

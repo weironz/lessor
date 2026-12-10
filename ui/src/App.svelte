@@ -15,9 +15,14 @@
   let state = $state(null)
   let leases = $state([])
   let packets = $state([])
+  let devicesVersion = $state(0)
   let error = $state(null)
   // 仅在刚创建作用域后设置；发现页据此锁定监听器而不是重新猜网卡。
   let discoveryTarget = $state(null)
+  let nextPacketId = 1
+  let refreshSeq = 0
+  let refreshInFlight = null
+  let refreshPending = false
 
   const TABS = [
     { id: 'scopes', label: '作用域' },
@@ -28,12 +33,35 @@
   ]
 
   async function refresh() {
-    try {
-      ;[state, leases] = await Promise.all([getState(), getLeases()])
-      error = null
-    } catch (e) {
-      error = e.message
+    if (refreshInFlight) {
+      refreshPending = true
+      return refreshInFlight
     }
+    const runOnce = async () => {
+      const seq = ++refreshSeq
+      try {
+        const [nextState, nextLeases] = await Promise.all([getState(), getLeases()])
+        if (seq === refreshSeq) {
+          state = nextState
+          leases = nextLeases
+          error = null
+        }
+      } catch (e) {
+        if (seq === refreshSeq) error = e.message
+      }
+    }
+    refreshInFlight = (async () => {
+      try {
+        await runOnce()
+        while (refreshPending) {
+          refreshPending = false
+          await runOnce()
+        }
+      } finally {
+        refreshInFlight = null
+      }
+    })()
+    return refreshInFlight
   }
 
   async function beginDiscovery(target) {
@@ -58,9 +86,10 @@
         )
         const hist = entries
           .map((e) => ({
+            _id: nextPacketId++,
             kind: 'packet',
             at: e.at,
-            client: e.mac ?? e.clientId,
+            client: e.clientId,
             request: e.request,
             result: e.result,
             ip: e.assignedIp,
@@ -75,19 +104,31 @@
       .catch(() => {})
     // 状态里的容量和运行时长不会通过事件推送，定时兜一下
     const tick = setInterval(refresh, 10_000)
+    let wasOffline = false
     const stop = connectEvents({
-      onStatus: (s) => (status = s),
+      onStatus: (s) => {
+        if (s === 'online' && wasOffline) {
+          void refresh()
+          devicesVersion += 1
+        }
+        wasOffline = s === 'offline'
+        status = s
+      },
       onEvent: (ev) => {
         if (ev.kind === 'packet') {
           // 只留最近 300 条，界面不该无限增长
-          packets = [ev, ...packets].slice(0, 300)
+          packets = [{ ...ev, _id: nextPacketId++ }, ...packets].slice(0, 300)
+        } else if (ev.kind === 'devicesChanged') {
+          devicesVersion += 1
         } else if (
           ev.kind === 'leasesChanged' ||
           ev.kind === 'reaped' ||
           ev.kind === 'scopesChanged' ||
-          ev.kind === 'settingsChanged'
+          ev.kind === 'settingsChanged' ||
+          ev.kind === 'lagged'
         ) {
-          refresh()
+          void refresh()
+          if (ev.kind === 'lagged') devicesVersion += 1
         }
       },
     })
@@ -166,7 +207,12 @@
   {:else if tab === 'settings'}
     <Settings settings={state?.discovery} onchange={refresh} />
   {:else}
-    <Discover target={discoveryTarget} settings={state?.discovery} />
+    <Discover
+      scopes={state?.scopes ?? []}
+      target={discoveryTarget}
+      settings={state?.discovery}
+      {devicesVersion}
+    />
   {/if}
 </main>
 {/if}

@@ -2,11 +2,12 @@
   // 空状态下的开工表单：服务已经起来了，只是还没有作用域。
   // 直连作用域由本机网卡推导；经中继的远端网段则显式填写。
   import { onMount } from 'svelte'
-  import { createScope, getInterfaces } from './api.js'
+  import { LINK_LABEL, createScope, getInterfaces, suggestPool } from './api.js'
 
   let { oncreated, oncancel = null, compact = false } = $props()
 
   let ifaces = $state([])
+  let loading = $state(true)
   let mode = $state('direct')
   let picked = $state('')
   let relayListener = $state('')
@@ -21,8 +22,6 @@
   let leaseSecs = $state('3600')
   let busy = $state(false)
   let err = $state(null)
-
-  const LINK_LABEL = { up: '已连接', down: '未插线' }
 
   // 一张网卡可能同时有普通地址和 APIPA 地址。地址而非网卡名才是
   // DHCP 的监听点，因此必须让用户明确选择哪一个。
@@ -47,31 +46,35 @@
       relayListener = ''
     } catch (e) {
       err = e.message
+    } finally {
+      loading = false
     }
   })
 
-  // 给一段能直接用的默认池。/24 及更小的网段取 .100-.199；
-  // 更大的网段猜不准，留空让人自己填。
+  function switchMode(next) {
+    if (mode === next) return
+    mode = next
+    poolStart = ''
+    poolEnd = ''
+    err = null
+    if (next === 'direct') suggest()
+    else suggestRelay()
+  }
+
+  // 按真实子网边界推荐一段避开监听地址的默认地址池。
   function suggest() {
     const c = current?.cidr
     if (!c) return
-    if (c.prefix >= 24) {
-      const base = c.addr.split('.').slice(0, 3).join('.')
-      const host = Number(c.addr.split('.')[3])
-      // 默认池绝不能包含服务端自己的监听地址。
-      const range = [[2, 99], [101, 199], [200, 254]]
-        .find(([start, end]) => host < start || host > end)
-      poolStart = `${base}.${range[0]}`
-      poolEnd = `${base}.${range[1]}`
-    } else {
-      poolStart = ''
-      poolEnd = ''
-    }
+    const range = suggestPool(c.addr, c.prefix)
+    poolStart = range ? range.start : ''
+    poolEnd = range ? range.end : ''
   }
 
   function suggestRelay() {
-    if (Number(relayPrefix) !== 24 || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(relaySubnet)) return
-    const base = relaySubnet.split('.').slice(0, 3).join('.')
+    const sub = relaySubnet.trim()
+    const prefix = Number(relayPrefix.trim())
+    if (prefix !== 24 || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(sub)) return
+    const base = sub.split('.').slice(0, 3).join('.')
     poolStart = `${base}.100`
     poolEnd = `${base}.199`
   }
@@ -82,18 +85,24 @@
     const listener = currentRelayListener?.cidr
     if (mode === 'direct' && !c) return
     if (mode === 'relay' && !listener) return
+    const start = poolStart.trim()
+    const end = poolEnd.trim()
+    const sub = relaySubnet.trim()
+    const prefixNum = Number(relayPrefix.trim())
+    const router = relayRouter.trim()
+    const rName = relayName.trim()
     busy = true
     err = null
     try {
       const body = mode === 'relay'
         ? {
-            name: relayName || `${relaySubnet}/${relayPrefix}（经中继）`,
+            name: rName || `${sub}/${prefixNum}（经中继）`,
             serverIp: listener.addr,
-            subnet: relaySubnet,
-            prefix: Number(relayPrefix),
-            poolStart,
-            poolEnd,
-            router: relayRouter,
+            subnet: sub,
+            prefix: prefixNum,
+            poolStart: start,
+            poolEnd: end,
+            router,
             leaseSecs: Number(leaseSecs),
             viaRelay: true,
           }
@@ -101,16 +110,14 @@
             name: current.name,
             serverIp: c.addr,
             prefix: c.prefix,
-            poolStart,
-            poolEnd,
+            poolStart: start,
+            poolEnd: end,
             router: c.addr,
             leaseSecs: Number(leaseSecs),
           }
       const created = await createScope(body)
       oncreated?.({
         scopeId: created.id,
-        serverIp: mode === 'relay' ? listener.addr : c.addr,
-        prefix: mode === 'relay' ? Number(relayPrefix) : c.prefix,
         viaRelay: mode === 'relay',
       })
     } catch (e2) {
@@ -130,13 +137,17 @@
         : '服务已经在跑了，选择直连网卡或配置一个经 Relay 的远端网段。'}
     </p>
 
-    {#if ifaces.length === 0}
+    {#if loading}
+      <p class="hint">正在读取本机网卡列表…</p>
+    {:else if err && ifaces.length === 0}
+      <p class="err">获取网卡列表失败：{err}</p>
+    {:else if ifaces.length === 0}
       <p class="err">没有找到可用的网卡（需要已配置 IPv4 地址的非环回网卡）。</p>
     {:else}
       <fieldset class="mode">
         <legend>服务方式</legend>
-        <label><input type="radio" name="mode" value="direct" bind:group={mode} /> 直连 DHCP</label>
-        <label><input type="radio" name="mode" value="relay" bind:group={mode} /> 经 DHCP Relay</label>
+        <label><input type="radio" name="mode" value="direct" checked={mode === 'direct'} onchange={() => switchMode('direct')} /> 直连 DHCP</label>
+        <label><input type="radio" name="mode" value="relay" checked={mode === 'relay'} onchange={() => switchMode('relay')} /> 经 DHCP Relay</label>
       </fieldset>
 
       {#if mode === 'direct'}
@@ -153,7 +164,7 @@
         <select id="relay-listener" bind:value={relayListener}>
           <option value="" disabled>请选择 lessor 本机地址</option>
           {#each addresses as item (item.key)}
-            <option value={item.key}>{item.name} — {item.cidr.addr}/{item.cidr.prefix}</option>
+            <option value={item.key}>{item.name} — {item.cidr.addr}/{item.cidr.prefix}{item.linkLabel ? `（${item.linkLabel}）` : ''}</option>
           {/each}
         </select>
         <label for="relay-name">作用域名称</label>
@@ -201,7 +212,7 @@
 
       {#if err}<p class="err">{err}</p>{/if}
 
-      <button type="submit" disabled={busy || !poolStart || !poolEnd || (mode === 'direct' ? !picked : !relayListener || !relaySubnet || !relayPrefix || !relayRouter)}>
+      <button type="submit" disabled={busy || !poolStart.trim() || !poolEnd.trim() || (mode === 'direct' ? !picked : !relayListener || !relaySubnet.trim() || !relayPrefix.trim() || !relayRouter.trim())}>
         {busy ? '创建中…' : '开始'}
       </button>
       {#if oncancel}
@@ -242,10 +253,10 @@
   .lease-tip { margin: -8px 0 14px; font-size: 12px; color: var(--muted); line-height: 1.45; }
   .lease-tip.warn {
     padding: 7px 10px;
-    color: #8a5a00;
+    color: var(--warn);
     background: var(--warn-bg);
     border: 1px solid var(--line);
     border-radius: 5px;
   }
-  .err { margin: 0 0 14px; font-size: 13px; color: #b3452f; }
+  .err { margin: 0 0 14px; font-size: 13px; color: var(--danger); }
 </style>

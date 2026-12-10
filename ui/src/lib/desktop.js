@@ -35,24 +35,27 @@ export async function checkUpdate() {
 export async function installUpdate(update, onStage) {
   const { invoke } = await import('@tauri-apps/api/core')
 
-  onStage?.({ stage: 'stopping' })
-  // 只停我们自己拉起的那个。attach 上去的外部实例（系统服务、别人手工起的）
-  // 不归这里管 —— 悄悄杀掉别人的 DHCP 服务器，后果比更新失败严重得多。
-  const stoppedOurs = await invoke('stop_local_server')
-
+  // 先完成下载与签名校验，再停掉本机 lessord 执行安装 ——
+  // 这样下载断网或验签失败时，本机 DHCP 服务仍正常运行不会被提前误杀。
   let total = 0
   let got = 0
-  await update.downloadAndInstall((e) => {
+  await update.download((e) => {
     if (e.event === 'Started') {
       total = e.data.contentLength ?? 0
       onStage?.({ stage: 'downloading', got: 0, total })
     } else if (e.event === 'Progress') {
       got += e.data.chunkLength ?? 0
       onStage?.({ stage: 'downloading', got, total })
-    } else if (e.event === 'Finished') {
-      onStage?.({ stage: 'installing' })
     }
   })
+
+  onStage?.({ stage: 'stopping' })
+  // 只停我们自己拉起的那个。attach 上去的外部实例（系统服务、别人手工起的）
+  // 不归这里管 —— 悄悄杀掉别人的 DHCP 服务器，后果比更新失败严重得多。
+  const stoppedOurs = await invoke('stop_local_server')
+
+  onStage?.({ stage: 'installing' })
+  await update.install()
 
   // Windows 上安装程序会自己把当前进程带走，走不到这里；
   // 其他平台需要我们自己重启。

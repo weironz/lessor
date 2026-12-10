@@ -8,11 +8,14 @@ async function json(path, init) {
   })
   if (!res.ok) {
     let detail = ''
-    try {
-      const body = await res.json()
-      detail = body.error ?? ''
-    } catch {
-      // 不是 JSON 就算了，状态码本身已经能说明问题
+    const text = await res.text().catch(() => '')
+    if (text) {
+      try {
+        const body = JSON.parse(text)
+        detail = body?.error ?? ''
+      } catch {
+        detail = text.trim()
+      }
     }
     throw new Error(detail || `${res.status} ${res.statusText}`)
   }
@@ -72,12 +75,6 @@ export const patchReservation = (id, client, body) =>
 export const deleteReservation = (id, client) =>
   json(`/api/scopes/${id}/reservations/${encodeURIComponent(client)}`, { method: 'DELETE' })
 
-export const discover = (addr, prefix, sweep = true) =>
-  json('/api/discover', {
-    method: 'POST',
-    body: JSON.stringify({ addr, prefix, sweep }),
-  })
-
 // 作用域发现不接受浏览器传入的本机地址：服务端从作用域绑定的监听器取得
 // 目标，避免“DHCP 在 A 网卡、扫描却跑到 B 网卡”的错配。
 export const discoverScope = (id, { sweep = true, waitMs = 1000 } = {}) =>
@@ -85,11 +82,6 @@ export const discoverScope = (id, { sweep = true, waitMs = 1000 } = {}) =>
     method: 'POST',
     body: JSON.stringify({ sweep, waitMs }),
   })
-
-export const getScopeDevices = (id, { kind } = {}) => {
-  const query = kind ? `?kind=${encodeURIComponent(kind)}` : ''
-  return json(`/api/v1/scopes/${id}/devices${query}`)
-}
 
 // 聚合读取所有已扫描作用域的缓存；这是纯 GET，不会触发任何网络探测。
 export const getDevices = ({ kind, scopeId } = {}) => {
@@ -123,8 +115,9 @@ export function connectEvents({ onEvent, onStatus }) {
       }
     }
     ws.onclose = () => {
+      if (closed) return
       onStatus('offline')
-      if (!closed) timer = setTimeout(open, 2000)
+      timer = setTimeout(open, 2000)
     }
     ws.onerror = () => ws?.close()
   }
@@ -157,4 +150,68 @@ export function fmtAgo(unix, nowSec = Math.floor(Date.now() / 1000)) {
 
 export function fmtClock(unix) {
   return new Date(unix * 1000).toLocaleTimeString('zh-CN', { hour12: false })
+}
+
+export function fmtTime(unix) {
+  if (!unix) return '—'
+  return new Date(unix * 1000).toLocaleString('zh-CN', { hour12: false })
+}
+
+export const LINK_LABEL = { up: '已连接', down: '未插线' }
+
+function parseIpv4(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip?.trim() ?? '')
+  if (!m) return null
+  const parts = m.slice(1).map(Number)
+  if (parts.some((n) => n > 255)) return null
+  return (((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0)
+}
+
+function formatIpv4(num) {
+  return `${(num >>> 24) & 255}.${(num >>> 16) & 255}.${(num >>> 8) & 255}.${num & 255}`
+}
+
+/**
+ * 按真实子网边界推荐一段避开服务端地址的默认地址池。
+ * 仅对 /24–/30 推荐；更大的网段（</24）和点对点（/31–/32）返回 null 由用户显式填写。
+ */
+export function suggestPool(addr, prefix, prevStart = '', prevEnd = '') {
+  const ip = parseIpv4(addr)
+  if (ip === null || !Number.isInteger(prefix) || prefix < 24 || prefix > 30) return null
+  const mask = (0xffffffff << (32 - prefix)) >>> 0
+  const net = (ip & mask) >>> 0
+  const bcast = (net | (~mask >>> 0)) >>> 0
+  const firstHost = net + 1
+  const lastHost = bcast - 1
+  if (firstHost > lastHost) return null
+
+  if (prefix === 24) {
+    const ps = parseIpv4(prevStart)
+    const pe = parseIpv4(prevEnd)
+    if (ps !== null && pe !== null) {
+      const prevS = ps & 255
+      const prevE = pe & 255
+      const start = net + prevS
+      const end = net + prevE
+      if (start >= firstHost && end <= lastHost && start <= end && (ip < start || ip > end)) {
+        return { start: formatIpv4(start), end: formatIpv4(end) }
+      }
+    }
+    const host = ip & 255
+    const range = [
+      [2, 99],
+      [101, 199],
+      [200, 254],
+    ].find(([s, e]) => host < s || host > e)
+    return range ? { start: formatIpv4(net + range[0]), end: formatIpv4(net + range[1]) } : null
+  }
+
+  // /25–/30：在避开服务端地址的左右两个合法主机区间里取更宽的一段
+  const candidates = []
+  if (ip > firstHost) candidates.push([firstHost, ip - 1])
+  if (ip < lastHost) candidates.push([ip + 1, lastHost])
+  if (candidates.length === 0) return null
+  candidates.sort((a, b) => b[1] - b[0] - (a[1] - a[0]))
+  const [start, end] = candidates[0]
+  return { start: formatIpv4(start), end: formatIpv4(end) }
 }
