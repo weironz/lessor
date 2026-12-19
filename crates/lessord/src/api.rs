@@ -61,6 +61,9 @@ pub fn router(state: AppState) -> Router {
             "/api/scopes/{id}/boot/http-url",
             get(get_scope_http_url).patch(patch_scope_http_url),
         )
+        .route("/api/v6/scopes", get(get_scopes6).post(post_scope6))
+        .route("/api/v6/scopes/{id}", delete(delete_scope6))
+        .route("/api/v6/leases", get(get_leases6))
         .route("/api/events", get(events))
         .route("/api", any(api_not_found))
         .route("/api/{*rest}", any(api_not_found))
@@ -803,6 +806,66 @@ async fn get_audit(
     ))
 }
 
+// ---------- DHCPv6 作用域与租约 ----------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewScope6 {
+    name: Option<String>,
+    prefix: std::net::Ipv6Addr,
+    prefix_len: u8,
+    #[serde(default)]
+    pools: Vec<lessor_core::dhcp6::Range6>,
+    #[serde(default)]
+    reservations: Vec<lessor_core::dhcp6::Reservation6>,
+    #[serde(default)]
+    dns: Vec<std::net::Ipv6Addr>,
+    bootfile_url: Option<String>,
+    preferred_secs: Option<u32>,
+    valid_secs: Option<u32>,
+    #[serde(default)]
+    stateless_only: bool,
+}
+
+async fn get_scopes6(State(st): State<AppState>) -> Json<Vec<crate::state::Scope6Status>> {
+    Json(st.scopes6().await)
+}
+
+async fn post_scope6(State(st): State<AppState>, Json(req): Json<NewScope6>) -> Response {
+    let mut scope = lessor_core::dhcp6::Scope6::new(
+        0,
+        req.name.unwrap_or_else(|| "v6".into()),
+        req.prefix,
+        req.prefix_len,
+    );
+    scope.pools = req.pools;
+    scope.reservations = req.reservations;
+    scope.dns = req.dns;
+    scope.bootfile_url = req.bootfile_url.filter(|u| !u.trim().is_empty());
+    if let Some(p) = req.preferred_secs {
+        scope.preferred_secs = p;
+    }
+    if let Some(v) = req.valid_secs {
+        scope.valid_secs = v;
+    }
+    scope.stateless_only = req.stateless_only;
+    match st.add_scope6(scope).await {
+        Ok(id) => (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response(),
+        Err(error) => config_change_error(error),
+    }
+}
+
+async fn delete_scope6(State(st): State<AppState>, Path(id): Path<u32>) -> Response {
+    match st.remove_scope6(ScopeId(id)).await {
+        Ok(dropped) => Json(serde_json::json!({ "droppedLeases": dropped })).into_response(),
+        Err(error) => config_change_error(error),
+    }
+}
+
+async fn get_leases6(State(st): State<AppState>) -> Json<Vec<lessor_core::dhcp6::Lease6>> {
+    Json(st.leases6().await)
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ClearLeasesQuery {
@@ -1416,6 +1479,7 @@ mod tests {
             listeners: Vec::new(),
             scopes: vec![scope],
             discovery: crate::config::DiscoverySettings::default(),
+            ..Default::default()
         })
     }
 
@@ -1429,6 +1493,7 @@ mod tests {
             listeners: vec![listener.clone()],
             scopes: vec![scope],
             discovery: Default::default(),
+            ..Default::default()
         });
         assert_eq!(
             readyz(State(state.clone())).await.status(),
@@ -1502,6 +1567,7 @@ mod tests {
             listeners: vec![listener],
             scopes: vec![scope],
             discovery: Default::default(),
+            ..Default::default()
         })
         .with_config_path(Some(path.clone()));
         use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode};
@@ -1732,6 +1798,7 @@ mod tests {
             listeners: Vec::new(),
             scopes: vec![scope],
             discovery: Default::default(),
+            ..Default::default()
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1870,6 +1937,7 @@ mod tests {
             listeners: Vec::new(),
             scopes: vec![scope],
             discovery: Default::default(),
+            ..Default::default()
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1962,6 +2030,7 @@ mod tests {
             ],
             scopes: vec![s1, s2],
             discovery: Default::default(),
+            ..Default::default()
         });
 
         let mut d1 = Message::default();
@@ -2030,6 +2099,7 @@ mod tests {
             listeners: Vec::new(),
             scopes: vec![scope],
             discovery: Default::default(),
+            ..Default::default()
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2103,6 +2173,7 @@ mod tests {
             listeners: Vec::new(),
             scopes: vec![authed_scope],
             discovery: Default::default(),
+            ..Default::default()
         })
         .with_token(Some("secret".into()));
         let auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2149,6 +2220,7 @@ mod tests {
                 mode: DiscoveryMode::Disabled,
                 interval_secs: 600,
             },
+            ..Default::default()
         };
         let mut scope = lessor_core::Scope::new(1, "s1", Ipv4Addr::new(10, 20, 0, 0), 24);
         scope.pools.push(
@@ -2207,6 +2279,7 @@ mod tests {
             listeners: Vec::new(),
             scopes: vec![scope.clone()],
             discovery: Default::default(),
+            ..Default::default()
         })
         .with_token(Some("secret".into()))
         .with_observe(true);
@@ -2234,6 +2307,7 @@ mod tests {
             listeners: Vec::new(),
             scopes: vec![scope],
             discovery: Default::default(),
+            ..Default::default()
         })
         .with_observe(true);
         let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2256,6 +2330,7 @@ mod tests {
             listeners: Vec::new(),
             scopes: Vec::new(),
             discovery: Default::default(),
+            ..Default::default()
         });
         let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr3 = listener3.local_addr().unwrap();
@@ -2327,6 +2402,7 @@ mod tests {
             }],
             scopes: vec![scope],
             discovery: Default::default(),
+            ..Default::default()
         })
         .with_auth(crate::audit::AuthConfig::new(
             Some("adm-tok".into()),
@@ -2411,6 +2487,45 @@ mod tests {
         assert_eq!(entries[2]["status"], 201);
         assert_eq!(entries[3]["role"], "viewer");
         assert_eq!(entries[3]["status"], 403);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dhcp6_rest_endpoints_create_list_and_delete_scopes() {
+        let state = AppState::new(crate::config::Config::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        let payload = r#"{
+            "name": "rack-v6",
+            "prefix": "fd00:100::",
+            "prefixLen": 64,
+            "pools": [{"start": "fd00:100::10", "end": "fd00:100::ff"}],
+            "dns": ["fd00:100::53"],
+            "bootfileUrl": "http://[fd00:100::1]:8081/bootx64.efi"
+        }"#;
+        let (code, _, body) = http_call(addr, "POST", "/api/v6/scopes", Some(payload)).await;
+        assert_eq!(code, 201, "body={body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["id"], 1);
+
+        let (code, _, body) = http_call(addr, "GET", "/api/v6/scopes", None).await;
+        assert_eq!(code, 200);
+        let list: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "rack-v6");
+        assert_eq!(list[0]["used"], 0);
+
+        let (code, _, body) = http_call(addr, "GET", "/api/v6/leases", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(body.trim(), "[]");
+
+        let (code, _, _) = http_call(addr, "DELETE", "/api/v6/scopes/1", None).await;
+        assert_eq!(code, 200);
 
         server.abort();
     }

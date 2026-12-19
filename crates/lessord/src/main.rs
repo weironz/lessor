@@ -10,6 +10,7 @@ mod capture;
 mod config;
 mod conflict;
 mod dhcp;
+mod dhcp6;
 mod discovery_refresh;
 mod health;
 mod link_watch;
@@ -127,6 +128,14 @@ struct Cli {
     #[arg(long, default_value_t = 68, value_name = "端口")]
     client_port: u16,
 
+    /// DHCPv6 服务端口，默认 547（配置了 scopes6/listeners6 时自动启用）。
+    #[arg(long, default_value_t = 547, value_name = "端口")]
+    dhcp6_port: u16,
+
+    /// DHCPv6 客户端应答端口，默认 546。
+    #[arg(long, default_value_t = 546, value_name = "端口")]
+    client6_port: u16,
+
     /// 过期租约的回收间隔（秒）
     #[arg(long, default_value_t = 30, value_name = "秒", value_parser = clap::value_parser!(u64).range(1..))]
     reap_secs: u64,
@@ -225,6 +234,7 @@ struct Cli {
 struct Started {
     cfg: Config,
     ports: Ports,
+    ports6: dhcp6::Ports6,
     http: SocketAddr,
     reap_secs: u64,
     token: Option<String>,
@@ -364,6 +374,10 @@ impl Cli {
         Ok(Started {
             cfg,
             ports,
+            ports6: dhcp6::Ports6 {
+                server: self.dhcp6_port,
+                client: self.client6_port,
+            },
             http: self.http,
             reap_secs: self.reap_secs,
             token: self.token.clone(),
@@ -475,6 +489,7 @@ async fn main() -> Result<()> {
     let Started {
         mut cfg,
         ports,
+        ports6,
         http: http_addr,
         reap_secs,
         token,
@@ -654,6 +669,26 @@ async fn main() -> Result<()> {
         |tasks: &mut tokio::task::JoinSet<()>, st: AppState, listener: Listener| {
             tasks.spawn(dhcp::serve_forever(st, listener, ports));
         };
+
+    if !cfg.listeners6.is_empty() {
+        for l6 in cfg.listeners6.clone() {
+            tasks.spawn(dhcp6::serve_forever(
+                state.clone(),
+                l6.bind.unwrap_or(std::net::Ipv6Addr::UNSPECIFIED),
+                l6.scope_id,
+                l6.iface_index,
+                ports6,
+            ));
+        }
+    } else if !cfg.scopes6.is_empty() {
+        tasks.spawn(dhcp6::serve_forever(
+            state.clone(),
+            std::net::Ipv6Addr::UNSPECIFIED,
+            None,
+            0,
+            ports6,
+        ));
+    }
 
     // 后面探测同段其他 DHCP 要用，先留一份监听信息
     let listen_probes: Vec<Listener> = cfg.listeners.clone();

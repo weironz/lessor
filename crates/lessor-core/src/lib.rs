@@ -4,6 +4,7 @@
 //! 目的是让分配策略和租约状态机可以被确定性地测试，并在三个平台上共用同一份实现。
 
 pub mod addr;
+pub mod dhcp6;
 pub mod lease;
 pub mod scope;
 pub mod server;

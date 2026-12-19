@@ -317,6 +317,7 @@ async fn adding_a_conflicting_reservation_preserves_the_config_and_lease() {
             scopes: config().scopes,
             listeners: Vec::new(),
             discovery: Default::default(),
+            ..Default::default()
         })
         .with_store(store);
         state

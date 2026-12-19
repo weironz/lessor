@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -136,12 +136,31 @@ pub fn scope_conflict<'a>(
     None
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// DHCPv6 监听点：默认监听 `[::]`，可选指定链路本地/单播 IPv6 地址与网卡索引。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Listener6 {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bind: Option<Ipv6Addr>,
+    #[serde(default)]
+    pub iface_index: u32,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub scope_id: Option<lessor_core::ScopeId>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Config {
+    #[serde(default)]
     pub listeners: Vec<Listener>,
+    #[serde(default)]
     pub scopes: Vec<Scope>,
     #[serde(default)]
     pub discovery: DiscoverySettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes6: Vec<lessor_core::dhcp6::Scope6>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listeners6: Vec<Listener6>,
 }
 
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -275,6 +294,16 @@ impl Config {
             problems.push("周期扫描间隔必须在 5 分钟到 24 小时之间".into());
         }
 
+        let mut scope6_ids = HashSet::new();
+        for s6 in &self.scopes6 {
+            if !scope6_ids.insert(s6.id) {
+                problems.push(format!("DHCPv6 作用域 ID {} 重复", s6.id));
+            }
+            for e in s6.validate() {
+                problems.push(format!("DHCPv6 作用域 {}（{}）: {e}", s6.name, s6.id));
+            }
+        }
+
         if !problems.is_empty() {
             bail!("配置有问题：\n  - {}", problems.join("\n  - "));
         }
@@ -293,6 +322,7 @@ impl Config {
                 listeners: Vec::new(),
                 scopes: Vec::new(),
                 discovery: DiscoverySettings::default(),
+                ..Self::default()
             };
             cfg.check()?;
             return Ok(cfg);
@@ -322,6 +352,7 @@ impl Config {
                 vec![scope]
             },
             discovery: DiscoverySettings::default(),
+            ..Self::default()
         };
         cfg.check()?;
         Ok(cfg)
@@ -633,6 +664,7 @@ mod tests {
             }],
             scopes: Vec::new(),
             discovery: DiscoverySettings::default(),
+            ..Config::default()
         };
         assert!(c.check().is_ok(), "零作用域是合法状态，不是配置错误");
     }

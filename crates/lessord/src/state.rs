@@ -330,6 +330,9 @@ struct Inner {
     store: StoreWithProbe,
     discoveries: HashMap<ScopeId, CachedDiscovery>,
     discovery_settings: DiscoverySettings,
+    server6: lessor_core::dhcp6::ServerConfig6,
+    listeners6: Vec<crate::config::Listener6>,
+    store6: lessor_core::dhcp6::MemoryStore6,
 }
 
 impl Inner {
@@ -338,6 +341,8 @@ impl Inner {
             listeners: self.listeners.clone(),
             scopes: self.server.scopes.clone(),
             discovery: self.discovery_settings.clone(),
+            scopes6: self.server6.scopes.clone(),
+            listeners6: self.listeners6.clone(),
         }
     }
 }
@@ -533,6 +538,15 @@ pub struct ScopePatch {
     pub boot_policy: Option<lessor_core::BootPolicy>,
 }
 
+/// DHCPv6 作用域运行时快照。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scope6Status {
+    #[serde(flatten)]
+    pub scope: lessor_core::dhcp6::Scope6,
+    pub used: u64,
+}
+
 /// 静态保留条目局部更新参数。
 #[derive(Debug, Default)]
 pub struct ReservationPatch {
@@ -690,6 +704,12 @@ impl AppState {
                 },
                 discoveries: HashMap::new(),
                 discovery_settings,
+                server6: lessor_core::dhcp6::ServerConfig6::new(
+                    lessor_core::dhcp6::ServerConfig6::default_server_duid(),
+                    cfg.scopes6,
+                ),
+                listeners6: cfg.listeners6,
+                store6: lessor_core::dhcp6::MemoryStore6::new(),
             })),
             events,
             started_at: now(),
@@ -822,6 +842,8 @@ impl AppState {
         current.listeners = next.listeners;
         current.server.scopes = next.scopes;
         current.discovery_settings = next.discovery;
+        current.server6.scopes = next.scopes6;
+        current.listeners6 = next.listeners6;
     }
 
     /// 原子写入设备发现状态。发现失败不影响 DHCP；下次扫描会再写一次。
@@ -2525,8 +2547,11 @@ impl AppState {
     pub async fn reap(&self) -> usize {
         let (n, remaining) = {
             let mut g = self.inner.write().await;
-            let n = g.store.reap(now());
-            let remaining: std::collections::HashSet<(ScopeId, Ipv4Addr)> = if n > 0 {
+            let t = now();
+            let n4 = g.store.reap(t);
+            let n6 = g.store6.reap(t);
+            let n = n4 + n6;
+            let remaining: std::collections::HashSet<(ScopeId, Ipv4Addr)> = if n4 > 0 {
                 g.store
                     .all()
                     .into_iter()
@@ -2546,6 +2571,102 @@ impl AppState {
             self.emit(Event::LeasesChanged);
         }
         n
+    }
+
+    // ---------- DHCPv6 ----------
+
+    pub async fn handle_packet6(
+        &self,
+        req: &dhcproto::v6::Message,
+        scope_hint: Option<ScopeId>,
+    ) -> lessor_core::dhcp6::Outcome6 {
+        let at = now();
+        self.record_packet_activity(at);
+        let outcome = {
+            let mut g = self.inner.write().await;
+            let Inner {
+                server6, store6, ..
+            } = &mut *g;
+            lessor_core::dhcp6::handle6(
+                server6,
+                store6,
+                req,
+                lessor_core::dhcp6::RecvCtx6 {
+                    now: at,
+                    scope_hint,
+                },
+            )
+        };
+        if matches!(outcome, lessor_core::dhcp6::Outcome6::Reply(_)) {
+            self.emit(Event::LeasesChanged);
+        }
+        outcome
+    }
+
+    pub async fn scopes6(&self) -> Vec<Scope6Status> {
+        let g = self.inner.read().await;
+        let t = now();
+        g.server6
+            .scopes
+            .iter()
+            .map(|s| Scope6Status {
+                scope: s.clone(),
+                used: g.store6.used_in(s.id, t),
+            })
+            .collect()
+    }
+
+    pub async fn leases6(&self) -> Vec<lessor_core::dhcp6::Lease6> {
+        self.inner.read().await.store6.all()
+    }
+
+    pub async fn add_scope6(
+        &self,
+        mut scope: lessor_core::dhcp6::Scope6,
+    ) -> Result<ScopeId, ConfigChangeError> {
+        let _edit = self.config_edit_lock.lock().await;
+        let mut next = self.inner.read().await.config();
+        let problems = scope.validate();
+        if !problems.is_empty() {
+            return Err(ConfigChangeError::Invalid(problems));
+        }
+        let last_id = next.scopes6.iter().map(|s| s.id.0).max().unwrap_or(0);
+        let id =
+            ScopeId(last_id.checked_add(1).ok_or_else(|| {
+                ConfigChangeError::Invalid(vec!["DHCPv6 作用域 ID 已耗尽".into()])
+            })?);
+        scope.id = id;
+        next.scopes6.push(scope);
+        self.persist_config(&next).await?;
+        {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, next);
+        }
+        self.emit(Event::ScopesChanged);
+        Ok(id)
+    }
+
+    pub async fn remove_scope6(&self, id: ScopeId) -> Result<usize, ConfigChangeError> {
+        let _edit = self.config_edit_lock.lock().await;
+        let mut next = self.inner.read().await.config();
+        let before = next.scopes6.len();
+        next.scopes6.retain(|s| s.id != id);
+        if next.scopes6.len() == before {
+            return Err(ConfigChangeError::NotFound(format!(
+                "没有 DHCPv6 作用域 {id}"
+            )));
+        }
+        self.persist_config(&next).await?;
+        let dropped = {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, next);
+            g.store6.clear_scope(id)
+        };
+        self.emit(Event::ScopesChanged);
+        if dropped > 0 {
+            self.emit(Event::LeasesChanged);
+        }
+        Ok(dropped)
     }
 }
 
@@ -2590,6 +2711,7 @@ mod tests {
                 24,
             )],
             discovery: DiscoverySettings::default(),
+            ..Default::default()
         }
     }
 
@@ -2699,6 +2821,7 @@ mod tests {
             }],
             scopes: vec![scope],
             discovery: DiscoverySettings::default(),
+            ..Default::default()
         });
 
         let bind_client = |chaddr: [u8; 6], ip: Ipv4Addr| {
@@ -2789,6 +2912,7 @@ mod tests {
             }],
             scopes: vec![scope],
             discovery: DiscoverySettings::default(),
+            ..Default::default()
         })
         .with_listener_spawner(tx);
 
@@ -2860,6 +2984,7 @@ mod tests {
             }],
             scopes: vec![scope],
             discovery: DiscoverySettings::default(),
+            ..Default::default()
         });
 
         let mac = [0x9c, 0x6b, 0x00, 0xb5, 0xfe, 0x9b];
@@ -2910,6 +3035,7 @@ mod tests {
             }],
             scopes: vec![scope],
             discovery: DiscoverySettings::default(),
+            ..Default::default()
         });
 
         // 池外合法主机 .50 允许
@@ -2980,6 +3106,7 @@ mod tests {
             ],
             scopes: vec![scope_1, scope_2],
             discovery: DiscoverySettings::default(),
+            ..Default::default()
         });
 
         // 1. Scope 1: HTTPClient DISCOVER（命中 MAC 保留） + Option 61 REQUEST/ACK
@@ -3120,6 +3247,7 @@ mod tests {
             }],
             scopes: vec![direct, relay],
             discovery: Default::default(),
+            ..Default::default()
         });
 
         let at = now();

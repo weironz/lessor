@@ -265,6 +265,7 @@ mod tests {
             listeners: Vec::new(),
             scopes: Vec::new(),
             discovery: crate::config::DiscoverySettings::default(),
+            ..Default::default()
         })
     }
 
