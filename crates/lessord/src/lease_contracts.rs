@@ -410,3 +410,104 @@ fn both_backends_support_mac_reservation_fallback_and_same_mac_takeover() {
         );
     });
 }
+
+#[test]
+fn both_backends_support_option82_port_reservation_and_hardware_swap_takeover() {
+    use dhcproto::v4::relay::{RelayAgentInformation, RelayInfo};
+
+    let with_port = |mut msg: Message, port: &[u8]| -> Message {
+        let mut info = RelayAgentInformation::default();
+        info.insert(RelayInfo::AgentCircuitId(port.to_vec()));
+        msg.opts_mut()
+            .insert(DhcpOption::RelayAgentInformation(info));
+        msg
+    };
+
+    both_backends(|store| {
+        let mut cfg = config();
+        let res_ip = ip(50);
+        cfg.scopes[0].reservations.push(Reservation {
+            client: ClientId::CircuitId(b"Ethernet1/17".to_vec()),
+            ip: res_ip,
+            hostname: Some("rack1-u17".into()),
+            boot: None,
+        });
+
+        // 1. 旧服务器 MAC 1 接入 Ethernet1/17，获取并绑定 .50
+        let d1 = with_port(packet(MessageType::Discover, 1, None), b"Ethernet1/17");
+        assert_eq!(
+            handle(&cfg, store, &d1, ctx(100))
+                .reply()
+                .unwrap()
+                .msg
+                .yiaddr(),
+            res_ip
+        );
+        let r1 = with_port(
+            packet(MessageType::Request, 1, Some(res_ip)),
+            b"Ethernet1/17",
+        );
+        assert_eq!(
+            handle(&cfg, store, &r1, ctx(101))
+                .reply()
+                .unwrap()
+                .msg
+                .opts()
+                .msg_type(),
+            Some(MessageType::Ack)
+        );
+        let bound_old = store.get_by_ip(SCOPE, res_ip).unwrap();
+        assert_eq!(bound_old.state, LeaseState::Bound);
+        assert_eq!(bound_old.client, ClientId::Mac(mac(1)));
+
+        // 旧服务器重发 DISCOVER 时原 Bound 租约保持不被降级成 Offered
+        assert_eq!(
+            handle(&cfg, store, &d1, ctx(110))
+                .reply()
+                .unwrap()
+                .msg
+                .yiaddr(),
+            res_ip
+        );
+        assert_eq!(store.get_by_ip(SCOPE, res_ip).unwrap(), bound_old);
+
+        // 2. 硬件更换：全新 MAC 2 + 全新 Option 61 DUID 接入同一端口 Ethernet1/17
+        let duid = vec![0xff, 0x09, 0x08, 0x07, 0x06];
+        let mut d2 = with_port(packet(MessageType::Discover, 2, None), b"Ethernet1/17");
+        d2.opts_mut()
+            .insert(DhcpOption::ClientIdentifier(duid.clone()));
+        let off2 = handle(&cfg, store, &d2, ctx(200)).reply().unwrap().clone();
+        assert_eq!(off2.msg.yiaddr(), res_ip);
+
+        let mut r2 = with_port(
+            packet(MessageType::Request, 2, Some(res_ip)),
+            b"Ethernet1/17",
+        );
+        r2.opts_mut()
+            .insert(DhcpOption::ClientIdentifier(duid.clone()));
+        let ack2 = handle(&cfg, store, &r2, ctx(201)).reply().unwrap().clone();
+        assert_eq!(ack2.msg.opts().msg_type(), Some(MessageType::Ack));
+        assert_eq!(ack2.msg.yiaddr(), res_ip);
+
+        let after = store.get_by_ip(SCOPE, res_ip).unwrap();
+        assert_eq!(after.state, LeaseState::Bound);
+        assert_eq!(after.client, ClientId::Opt61(duid.clone()));
+        assert_eq!(after.mac, Some(mac(2)));
+        assert_eq!(store.all().len(), 1);
+        assert!(store.get_by_client(SCOPE, &ClientId::Mac(mac(1))).is_none());
+
+        // 3. 若该地址正被 DECLINE 隔离，端口保留仍不得覆盖隔离记录
+        let mut dec = packet(MessageType::Decline, 2, Some(res_ip));
+        dec.opts_mut().insert(DhcpOption::ClientIdentifier(duid));
+        handle(&cfg, store, &dec, ctx(300));
+        assert_eq!(
+            store.get_by_ip(SCOPE, res_ip).unwrap().state,
+            LeaseState::Declined
+        );
+        let d3 = with_port(packet(MessageType::Discover, 3, None), b"Ethernet1/17");
+        assert_eq!(
+            handle(&cfg, store, &d3, ctx(301)).drop_reason(),
+            Some(DropReason::PoolExhausted)
+        );
+    });
+}

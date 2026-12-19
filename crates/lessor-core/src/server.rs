@@ -6,12 +6,13 @@
 
 use std::net::Ipv4Addr;
 
+use dhcproto::v4::relay::{RelayCode, RelayInfo};
 use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode, OptionCode};
 
 use crate::addr::{ClientId, MacAddr};
 use crate::lease::{Lease, LeaseState, UnixTime};
-use crate::scope::{BootClient, BootConfig, BootPolicy, Reservation, Scope, ScopeId};
-use crate::store::{AddressRequest, AllocSource, LeaseStore, allocate};
+use crate::scope::{BootClient, BootConfig, BootPolicy, ClientKeys, Reservation, Scope, ScopeId};
+use crate::store::{AddressRequest, AllocSource, LeaseStore, allocate_for};
 
 /// 应答该发到哪里。RFC 2131 §4.1 规定了这套优先级。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,6 +36,10 @@ pub struct Reply {
     pub scope_id: ScopeId,
     /// 地址是怎么选出来的。NAK 和 INFORM 没有分配动作，故为 None。
     pub alloc_source: Option<AllocSource>,
+    /// 请求报文携带的 Option 82 Sub-option 1（Agent Circuit ID）可读形式。
+    pub circuit_id: Option<String>,
+    /// 请求报文携带的 Option 82 Sub-option 2（Agent Remote ID）可读形式。
+    pub remote_id: Option<String>,
 }
 
 /// 为什么没有应答。界面上"这台机器插上了却没反应"时，这是第一手线索。
@@ -94,6 +99,14 @@ impl Outcome {
             Self::Drop(r) => Some(*r),
             _ => None,
         }
+    }
+
+    pub fn circuit_id(&self) -> Option<&str> {
+        self.reply().and_then(|r| r.circuit_id.as_deref())
+    }
+
+    pub fn remote_id(&self) -> Option<&str> {
+        self.reply().and_then(|r| r.remote_id.as_deref())
     }
 }
 
@@ -235,6 +248,50 @@ pub fn option_61_hex(msg: &Message) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// 请求里 option 82（RFC 3046）携带的某个 sub-option 原始字节。
+fn relay_sub_option(msg: &Message, code: RelayCode) -> Option<&[u8]> {
+    let Some(DhcpOption::RelayAgentInformation(info)) =
+        msg.opts().get(OptionCode::RelayAgentInformation)
+    else {
+        return None;
+    };
+    match info.get(code)? {
+        RelayInfo::AgentCircuitId(raw) | RelayInfo::AgentRemoteId(raw) if !raw.is_empty() => {
+            Some(raw.as_slice())
+        }
+        _ => None,
+    }
+}
+
+/// option 82 sub-option 1（Agent Circuit ID）：交换机把客户端接在哪个端口。
+///
+/// 不要求 `giaddr` 非零：二层 DHCP snooping 交换机插入 option 82 时常常不填
+/// `giaddr`。伪造 option 82 的风险与伪造 MAC 同级，靠接入交换机丢弃客户端
+/// 自带的 option 82（RFC 3046 §2.1 / §5）来防。
+pub fn circuit_id_of(msg: &Message) -> Option<&[u8]> {
+    relay_sub_option(msg, RelayCode::AgentCircuitId)
+}
+
+/// option 82 sub-option 2（Agent Remote ID）：通常是交换机自己的标识。
+pub fn remote_id_of(msg: &Message) -> Option<&[u8]> {
+    relay_sub_option(msg, RelayCode::AgentRemoteId)
+}
+
+/// circuit-id 的可读形式（如 `Ethernet1/17`，不可打印时为 `0x...`），给日志用。
+pub fn circuit_id_label(msg: &Message) -> Option<String> {
+    circuit_id_of(msg).map(crate::addr::relay_id_label)
+}
+
+/// remote-id 的可读形式，给日志用。
+pub fn remote_id_label(msg: &Message) -> Option<String> {
+    remote_id_of(msg).map(crate::addr::relay_id_label)
+}
+
+/// 一个请求用来匹配静态保留的全部标识。
+fn client_keys<'a>(msg: &'a Message, client: &'a ClientId, mac: Option<MacAddr>) -> ClientKeys<'a> {
+    ClientKeys::new(client, mac).with_relay(circuit_id_of(msg), remote_id_of(msg))
 }
 
 fn requested_ip(msg: &Message) -> Option<Ipv4Addr> {
@@ -490,6 +547,21 @@ fn apply_scope_options(
                 value.clone(),
             )));
     }
+
+    // 进阶选项：option 42 / 119 / 121 与自定义选项。
+    //
+    // 和 router / dns / domain 一致：配了就总是下发，不看 option 55。
+    // 不少固件和精简 DHCP 客户端的参数请求列表并不可靠，而多发一个客户端
+    // 不认识的选项是无害的。线上字节来自 `options.rs` 的 RFC 编码器，
+    // 用 Unknown 原样写入，不经 dhcproto 的类型化编码。
+    // 放在 extra_options 之后：同编号时专门字段 / 自定义选项优先。
+    for (code, value) in scope.advanced_options() {
+        msg.opts_mut()
+            .insert(DhcpOption::Unknown(dhcproto::v4::UnknownOption::new(
+                OptionCode::from(code),
+                value,
+            )));
+    }
 }
 
 /// 处理一个请求。会就地更新租约存储。
@@ -543,15 +615,15 @@ fn on_discover<S: LeaseStore + ?Sized>(
     // 挑地址的同时就占下来（短超时占位），防止并发的 DISCOVER 拿到同一个。
     // 客户端不跟进 REQUEST 的话，很快就会被回收。
     let mac = hardware_mac(req, client);
-    let reservation = scope.reservation_for(client, mac);
+    let keys = client_keys(req, client, mac);
+    let reservation = scope.reservation_for_keys(&keys);
     let lease_secs = effective_lease_secs(req, scope, reservation.is_some());
     let hostname = hostname(req).or_else(|| reservation.and_then(|r| r.hostname.clone()));
     let vendor_class = vendor_class(req);
-    let alloc = allocate(
+    let alloc = allocate_for(
         scope,
         store,
-        client,
-        mac,
+        &keys,
         AddressRequest::Discover(requested_ip(req)),
         ctx.now,
         |ip| Lease {
@@ -575,7 +647,6 @@ fn on_discover<S: LeaseStore + ?Sized>(
 
     let mut msg = base_reply(req, MessageType::Offer, ctx.server_ip);
     msg.set_yiaddr(alloc.ip);
-    let reservation = scope.reservation_for(client, mac);
     apply_scope_options(&mut msg, req, scope, reservation, lease_secs);
 
     Outcome::Reply(Reply {
@@ -583,6 +654,8 @@ fn on_discover<S: LeaseStore + ?Sized>(
         dest: dest_for(req, alloc.ip),
         scope_id: scope.id,
         alloc_source: Some(alloc.source),
+        circuit_id: circuit_id_label(req),
+        remote_id: remote_id_label(req),
     })
 }
 
@@ -601,6 +674,8 @@ fn nak(scope_id: ScopeId, req: &Message, server_ip: Ipv4Addr, why: &str) -> Outc
         dest,
         scope_id,
         alloc_source: None,
+        circuit_id: circuit_id_label(req),
+        remote_id: remote_id_label(req),
     })
 }
 
@@ -649,12 +724,14 @@ fn on_request<S: LeaseStore + ?Sized>(
         Err(_) => return Outcome::Drop(DropReason::StorageUnavailable),
     };
     let mac = hardware_mac(req, client).or_else(|| existing.as_ref().and_then(|l| l.mac));
+    let keys = client_keys(req, client, mac);
+    let matched = scope.reservation_match(&keys);
     let created_at = if let Some(l) = existing.as_ref() {
         l.created_at
     } else if scope
         .reservation_identifiers
         .contains(&crate::scope::ReservationIdentifier::HwAddress)
-        && let (Some(res), Some(hw)) = (scope.reservation_for(client, mac), mac)
+        && let (Some((res, _)), Some(hw)) = (matched, mac)
     {
         match store.try_get_by_ip(scope.id, res.ip) {
             Ok(Some(l)) if !l.is_expired(ctx.now) && l.hardware_mac() == Some(hw) => l.created_at,
@@ -665,7 +742,7 @@ fn on_request<S: LeaseStore + ?Sized>(
         ctx.now
     };
 
-    let reservation = scope.reservation_for(client, mac);
+    let reservation = matched.map(|(r, _)| r);
     let lease_secs = effective_lease_secs(req, scope, reservation.is_some());
     // 续租报文常省略 Option 12 / 60；保留原有主机名和 vendor_class，避免租约元数据被清空。
     let hostname = hostname(req)
@@ -673,11 +750,10 @@ fn on_request<S: LeaseStore + ?Sized>(
         .or_else(|| existing.as_ref().and_then(|l| l.hostname.clone()));
     let vendor_class =
         vendor_class(req).or_else(|| existing.as_ref().and_then(|l| l.vendor_class.clone()));
-    let alloc = allocate(
+    let alloc = allocate_for(
         scope,
         store,
-        client,
-        mac,
+        &keys,
         AddressRequest::Request(claimed),
         ctx.now,
         |ip| Lease {
@@ -701,7 +777,6 @@ fn on_request<S: LeaseStore + ?Sized>(
 
     let mut msg = base_reply(req, MessageType::Ack, ctx.server_ip);
     msg.set_yiaddr(alloc.ip).set_ciaddr(req.ciaddr());
-    let reservation = scope.reservation_for(client, mac);
     apply_scope_options(&mut msg, req, scope, reservation, lease_secs);
 
     Outcome::Reply(Reply {
@@ -709,6 +784,8 @@ fn on_request<S: LeaseStore + ?Sized>(
         dest: dest_for(req, alloc.ip),
         scope_id: scope.id,
         alloc_source: Some(alloc.source),
+        circuit_id: circuit_id_label(req),
+        remote_id: remote_id_label(req),
     })
 }
 
@@ -782,7 +859,7 @@ fn on_inform(scope: &Scope, req: &Message, client: &ClientId, ctx: RecvCtx) -> O
     msg.set_yiaddr(Ipv4Addr::UNSPECIFIED)
         .set_ciaddr(req.ciaddr());
     let mac = hardware_mac(req, client);
-    let reservation = scope.reservation_for(client, mac);
+    let reservation = scope.reservation_for_keys(&client_keys(req, client, mac));
     apply_scope_options(&mut msg, req, scope, reservation, scope.lease_secs);
     // INFORM 的应答不能带租期
     msg.opts_mut().remove(OptionCode::AddressLeaseTime);
@@ -801,5 +878,7 @@ fn on_inform(scope: &Scope, req: &Message, client: &ClientId, ctx: RecvCtx) -> O
         dest,
         scope_id: scope.id,
         alloc_source: None,
+        circuit_id: circuit_id_label(req),
+        remote_id: remote_id_label(req),
     })
 }

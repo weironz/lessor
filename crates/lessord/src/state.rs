@@ -1,6 +1,6 @@
 //! 共享状态与事件流。
 
-use lessor_core::store::StoreError;
+use lessor_core::store::{StoreError, Takeover};
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -45,6 +45,12 @@ pub struct PacketEvent {
     /// 要地址还是系统装好了在要地址"的时候。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vendor_class: Option<String>,
+    /// Option 82 Sub-option 1（Agent Circuit ID）可读形式。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub circuit_id: Option<String>,
+    /// Option 82 Sub-option 2（Agent Remote ID）可读形式。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
 }
 
 /// 内存环形缓冲中保留的最大结构化 DHCP 事务日志条数。
@@ -68,6 +74,10 @@ pub struct DhcpLogEntry {
     pub client_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opt61: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub circuit_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vendor_class: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -203,10 +213,9 @@ impl LeaseStore for StoreWithProbe {
         &mut self,
         lease: Lease,
         now: UnixTime,
-        takeover_mac: Option<lessor_core::MacAddr>,
+        takeover: Takeover,
     ) -> Result<bool, StoreError> {
-        self.store
-            .try_claim_for_reservation(lease, now, takeover_mac)
+        self.store.try_claim_for_reservation(lease, now, takeover)
     }
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
         self.store.remove(scope, ip)
@@ -276,12 +285,12 @@ impl LeaseStore for Store {
         &mut self,
         lease: Lease,
         now: UnixTime,
-        takeover_mac: Option<lessor_core::MacAddr>,
+        takeover: Takeover,
     ) -> Result<bool, StoreError> {
         match self {
-            Self::Memory(s) => s.try_claim_for_reservation(lease, now, takeover_mac),
-            Self::Sqlite(s) => s.try_claim_for_reservation(lease, now, takeover_mac),
-            Self::Postgres(s) => s.try_claim_for_reservation(lease, now, takeover_mac),
+            Self::Memory(s) => s.try_claim_for_reservation(lease, now, takeover),
+            Self::Sqlite(s) => s.try_claim_for_reservation(lease, now, takeover),
+            Self::Postgres(s) => s.try_claim_for_reservation(lease, now, takeover),
         }
     }
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
@@ -634,6 +643,11 @@ pub struct ScopePatch {
     pub pool: Option<(Ipv4Addr, Ipv4Addr)>,
     pub router: Option<Option<Ipv4Addr>>,
     pub dns: Option<Vec<Ipv4Addr>>,
+    pub domain: Option<Option<String>>,
+    pub ntp_servers: Option<Vec<Ipv4Addr>>,
+    pub domain_search: Option<Vec<String>>,
+    pub static_routes: Option<Vec<lessor_core::StaticRoute>>,
+    pub custom_options: Option<Vec<lessor_core::CustomOption>>,
     pub lease_secs: Option<u32>,
     pub reservation_identifiers: Option<Vec<lessor_core::ReservationIdentifier>>,
     /// 网络引导参数。`Some(None)` 是显式清空。
@@ -677,6 +691,12 @@ pub struct ScopeStatus {
     pub pool_end: Option<Ipv4Addr>,
     pub router: Option<Ipv4Addr>,
     pub dns: Vec<Ipv4Addr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    pub ntp_servers: Vec<Ipv4Addr>,
+    pub domain_search: Vec<String>,
+    pub static_routes: Vec<lessor_core::StaticRoute>,
+    pub custom_options: Vec<lessor_core::CustomOption>,
     pub lease_secs: u32,
     /// 本机在该网段上的地址。经中继服务的网段这里是 `None` ——
     /// 那不是配漏了，见下面的 `via_relay`。
@@ -1151,6 +1171,8 @@ impl AppState {
         let client = client_label(req);
         let mac = lessor_core::server::hardware_mac_of(req);
         let opt61 = lessor_core::server::option_61_hex(req);
+        let circuit_id = lessor_core::server::circuit_id_label(req);
+        let remote_id = lessor_core::server::remote_id_label(req);
         let vendor_class = lessor_core::server::vendor_class(req);
 
         let (matched_reservation, ev) = match &outcome {
@@ -1170,6 +1192,8 @@ impl AppState {
                         detail: reject_reason(&r.msg)
                             .or_else(|| r.alloc_source.map(|s| alloc_source_text(s).to_owned())),
                         vendor_class,
+                        circuit_id: circuit_id.clone(),
+                        remote_id: remote_id.clone(),
                     },
                 )
             }
@@ -1184,6 +1208,8 @@ impl AppState {
                     ip: None,
                     detail: Some((*note).to_owned()),
                     vendor_class,
+                    circuit_id: circuit_id.clone(),
+                    remote_id: remote_id.clone(),
                 },
             ),
             Outcome::Drop(r) => (
@@ -1210,6 +1236,8 @@ impl AppState {
                     }),
                     // 没应答的时候最需要知道是什么设备 —— 那正是要排查的那一台
                     vendor_class,
+                    circuit_id: circuit_id.clone(),
+                    remote_id: remote_id.clone(),
                 },
             ),
         };
@@ -1226,6 +1254,8 @@ impl AppState {
             mac,
             client_id: ev.client.clone(),
             opt61,
+            circuit_id,
+            remote_id,
             vendor_class: ev.vendor_class.clone(),
             assigned_ip: ev.ip,
             matched_reservation,
@@ -1540,6 +1570,14 @@ impl AppState {
                                 .opt61
                                 .as_deref()
                                 .is_some_and(|o| o.to_ascii_lowercase().contains(sub))
+                            || entry
+                                .circuit_id
+                                .as_deref()
+                                .is_some_and(|c| c.to_ascii_lowercase().contains(sub))
+                            || entry
+                                .remote_id
+                                .as_deref()
+                                .is_some_and(|r| r.to_ascii_lowercase().contains(sub))
                     }
                     _ => true,
                 },
@@ -2112,6 +2150,11 @@ impl AppState {
                         pool_end: s.pools.first().map(|pool| pool.end),
                         router: s.router,
                         dns: s.dns.clone(),
+                        domain: s.domain.clone(),
+                        ntp_servers: s.ntp_servers.clone(),
+                        domain_search: s.domain_search.clone(),
+                        static_routes: s.static_routes.clone(),
+                        custom_options: s.custom_options.clone(),
                         lease_secs: s.lease_secs,
                         server_ip,
                         listener_present: false,
@@ -2676,6 +2719,23 @@ impl AppState {
         if let Some(dns) = patch.dns {
             next.dns = dns;
         }
+        if let Some(domain) = patch.domain {
+            next.domain = domain
+                .map(|d| d.trim().to_owned())
+                .filter(|d| !d.is_empty());
+        }
+        if let Some(ntp_servers) = patch.ntp_servers {
+            next.ntp_servers = ntp_servers;
+        }
+        if let Some(domain_search) = patch.domain_search {
+            next.domain_search = domain_search;
+        }
+        if let Some(static_routes) = patch.static_routes {
+            next.static_routes = static_routes;
+        }
+        if let Some(custom_options) = patch.custom_options {
+            next.custom_options = custom_options;
+        }
         if let Some(secs) = patch.lease_secs {
             next.lease_secs = secs;
             next.offer_secs = next.offer_secs.min(secs);
@@ -2823,9 +2883,14 @@ impl AppState {
                 (lessor_core::ClientId::Mac(m), Some(hw)) => *m == hw,
                 _ => false,
             };
+            // Option 82 端口保留绑的是物理交换机端口，允许接管当前端口上旧硬件的有效租约
+            // （仍严格尊重 DECLINE 地址冲突隔离期）。
             if !lease.is_expired(at)
                 && (lease.state == lessor_core::LeaseState::Declined
-                    || (lease.is_active(at) && &lease.client != client && !same_mac))
+                    || (lease.is_active(at)
+                        && !client.is_relay_agent_id()
+                        && &lease.client != client
+                        && !same_mac))
             {
                 return Err(ConfigChangeError::Invalid(vec![format!(
                     "{ip} 已被占用或正在冲突隔离，请等待释放或到期后再设置保留"

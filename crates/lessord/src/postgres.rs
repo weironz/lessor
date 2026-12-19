@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use lessor_core::lease::{Lease, LeaseState, UnixTime};
-use lessor_core::store::StoreError;
+use lessor_core::store::{StoreError, Takeover};
 use lessor_core::{ClientId, LeaseStore, MacAddr, ScopeId};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -88,7 +88,7 @@ enum PgCommand {
     Claim {
         lease: Lease,
         now: UnixTime,
-        takeover_mac: Option<MacAddr>,
+        takeover: Takeover,
         reply: mpsc::Sender<Result<bool, StoreError>>,
     },
     Remove {
@@ -463,11 +463,11 @@ async fn worker_loop(
             PgCommand::Claim {
                 lease,
                 now,
-                takeover_mac,
+                takeover,
                 reply,
             } => {
                 let res = match ensure_client(&dsn, tls, &mut client).await {
-                    Ok(c) => pg_claim(c, &lease, now, takeover_mac).await,
+                    Ok(c) => pg_claim(c, &lease, now, takeover).await,
                     Err(e) => Err(e),
                 };
                 write_failed.store(res.is_err(), Ordering::Relaxed);
@@ -683,13 +683,7 @@ fn client_text(c: &ClientId) -> String {
 }
 
 fn parse_client(s: &str) -> ClientId {
-    if let Some(hex) = s.strip_prefix("id:").or_else(|| s.strip_prefix("opt61:"))
-        && let Some(b) = crate::capture::from_hex(hex).filter(|b| !b.is_empty())
-    {
-        return ClientId::Opt61(b);
-    }
     s.parse()
-        .map(ClientId::Mac)
         .unwrap_or_else(|_| ClientId::Opt61(s.as_bytes().to_vec()))
 }
 
@@ -722,7 +716,7 @@ fn row_to_lease(row: &Row) -> Lease {
             .and_then(|s| s.parse::<MacAddr>().ok())
             .or(match &parsed_client {
                 ClientId::Mac(m) => Some(*m),
-                ClientId::Opt61(_) => None,
+                _ => None,
             });
     let state: String = row.get("state");
     let expires_at: i64 = row.get("expires_at");
@@ -850,13 +844,14 @@ async fn pg_claim(
     client: &mut Client,
     lease: &Lease,
     now: UnixTime,
-    takeover_mac: Option<MacAddr>,
+    takeover: Takeover,
 ) -> Result<bool, StoreError> {
     let scope_id = i64::from(lease.scope_id.0);
     let ip_str = lease.ip.to_string();
     let cid = client_text(&lease.client);
     let mac = lease.mac.map(|m| m.to_string());
-    let mac_filter = takeover_mac.filter(|m| !m.is_zero()).map(|m| m.to_string());
+    let mac_filter = takeover.mac.filter(|m| !m.is_zero()).map(|m| m.to_string());
+    let port_takeover = takeover.port;
     let state = state_text(lease.state);
     let expires_at = lease.expires_at as i64;
     let created_at = lease.created_at as i64;
@@ -893,8 +888,14 @@ async fn pg_claim(
                 OR leases.state = 'free'
                 OR (leases.state != 'declined'
                     AND (leases.client = EXCLUDED.client
-                         OR ($12::TEXT IS NOT NULL AND (leases.mac = $12 OR leases.client = $12)))
-                    AND NOT (leases.state = 'bound' AND EXCLUDED.state = 'offered'))",
+                         OR ($12::TEXT IS NOT NULL AND (COALESCE(leases.mac, '') = $12 OR leases.client = $12))
+                         OR $13::BOOL)
+                    AND NOT (
+                        (leases.client = EXCLUDED.client
+                         OR ($12::TEXT IS NOT NULL AND (COALESCE(leases.mac, '') = $12 OR leases.client = $12)))
+                        AND leases.state = 'bound'
+                        AND EXCLUDED.state = 'offered'
+                    ))",
             &[
                 &scope_id,
                 &ip_str,
@@ -908,6 +909,7 @@ async fn pg_claim(
                 &last_seen,
                 &now_i64,
                 &mac_filter,
+                &port_takeover,
             ],
         ),
     )
@@ -1169,7 +1171,7 @@ impl LeaseStore for PostgresStore {
         self.send_cmd(|reply| PgCommand::Claim {
             lease,
             now,
-            takeover_mac: None,
+            takeover: Takeover::default(),
             reply,
         })
         .unwrap_or(Err(StoreError))
@@ -1179,12 +1181,12 @@ impl LeaseStore for PostgresStore {
         &mut self,
         lease: Lease,
         now: UnixTime,
-        takeover_mac: Option<MacAddr>,
+        takeover: Takeover,
     ) -> Result<bool, StoreError> {
         self.send_cmd(|reply| PgCommand::Claim {
             lease,
             now,
-            takeover_mac,
+            takeover,
             reply,
         })
         .unwrap_or(Err(StoreError))
@@ -1659,13 +1661,40 @@ mod tests {
             last_seen: 1100,
         };
         assert!(
-            b.try_claim_for_reservation(takeover_lease, 1100, Some(winner_mac))
+            b.try_claim_for_reservation(takeover_lease, 1100, Takeover::same_mac(Some(winner_mac)))
                 .unwrap()
         );
         assert!(a.get_by_ip(scope, ip).is_none(), "同 MAC 旧租约应已回收");
         let after = a.get_by_ip(scope, res_ip).unwrap();
         assert_eq!(after.client, ClientId::Opt61(duid));
         assert_eq!(after.mac, Some(winner_mac));
+
+        // 端口保留硬件更换接管：全新 MAC 通过 Takeover::port 平滑接管原 Bound 地址
+        let replacement_mac = MacAddr([0x02, 0x00, 0x00, 0x00, 0x01, 0x99]);
+        let port_takeover_lease = Lease {
+            ip: res_ip,
+            client: ClientId::Mac(replacement_mac),
+            mac: Some(replacement_mac),
+            scope_id: scope,
+            state: LeaseState::Bound,
+            expires_at: 6000,
+            hostname: Some("b200-01".into()),
+            vendor_class: None,
+            created_at: 1200,
+            last_seen: 1200,
+        };
+        assert!(
+            a.try_claim_for_reservation(
+                port_takeover_lease,
+                1200,
+                Takeover::port(Some(replacement_mac)),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            b.get_by_ip(scope, res_ip).unwrap().client,
+            ClientId::Mac(replacement_mac)
+        );
 
         // 过期回收
         assert_eq!(a.reap(6000), 1);

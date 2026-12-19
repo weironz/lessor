@@ -426,12 +426,13 @@ pub fn parse_option(s: &str) -> Result<(u8, Vec<u8>)> {
     Ok((code, bytes))
 }
 
-/// 让 `Reservation` 能从 `MAC=IP` 或 `MAC=IP=主机名` 解析。
+/// 让 `Reservation` 能从 `客户端标识=IP` 或 `客户端标识=IP=主机名` 解析
+/// （客户端标识支持 MAC、`id:<hex>`、`circuit:<文本|0xhex>`、`remote:<文本|0xhex>`）。
 pub fn parse_reservation(s: &str) -> Result<Reservation> {
     let mut parts = s.split('=');
-    let mac = parts
+    let client = parts
         .next()
-        .with_context(|| format!("保留项格式应为 MAC=IP[=主机名]，收到 {s}"))?;
+        .with_context(|| format!("保留项格式应为 客户端标识=IP[=主机名]，收到 {s}"))?;
     let ip = parts
         .next()
         .with_context(|| format!("保留项缺少 IP：{s}"))?;
@@ -441,10 +442,10 @@ pub fn parse_reservation(s: &str) -> Result<Reservation> {
         .filter(|h| !h.is_empty())
         .map(str::to_owned);
     if parts.next().is_some() {
-        bail!("保留项格式应为 MAC=IP[=主机名]，包含多余的 '='：{s}");
+        bail!("保留项格式应为 客户端标识=IP[=主机名]，包含多余的 '='：{s}");
     }
     Ok(Reservation {
-        client: lessor_core::ClientId::Mac(mac.trim().parse()?),
+        client: client.trim().parse()?,
         ip: ip
             .trim()
             .parse()
@@ -626,6 +627,21 @@ mod tests {
 
         let r = parse_reservation("ac1f6b8e0001=192.168.88.51=bmc-01").unwrap();
         assert_eq!(r.hostname.as_deref(), Some("bmc-01"));
+
+        let r_circ = parse_reservation("circuit:Ethernet1/17=192.168.88.52=rack1-u17").unwrap();
+        assert_eq!(
+            r_circ.client,
+            lessor_core::ClientId::CircuitId(b"Ethernet1/17".to_vec())
+        );
+        assert_eq!(r_circ.ip, ip(192, 168, 88, 52));
+        assert_eq!(r_circ.hostname.as_deref(), Some("rack1-u17"));
+
+        let r_rem = parse_reservation("remote:0x001b21=192.168.88.53").unwrap();
+        assert_eq!(
+            r_rem.client,
+            lessor_core::ClientId::RemoteId(vec![0x00, 0x1b, 0x21])
+        );
+        assert_eq!(r_rem.ip, ip(192, 168, 88, 53));
     }
 
     #[test]

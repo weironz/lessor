@@ -6,17 +6,21 @@
 pub mod addr;
 pub mod dhcp6;
 pub mod lease;
+pub mod options;
 pub mod scope;
 pub mod server;
 pub mod store;
 
-pub use addr::{ClientId, MacAddr, ParseMacError, Range};
+pub use addr::{ClientId, MacAddr, ParseClientIdError, ParseMacError, Range};
 pub use lease::{Lease, LeaseState, UnixTime};
+pub use options::{CustomOption, CustomOptionKind, StaticRoute};
 pub use scope::{
-    BootClient, BootConfig, BootPolicy, Reservation, ReservationBoot, ReservationIdentifier, Scope,
-    ScopeError, ScopeId,
+    BootClient, BootConfig, BootPolicy, ClientKeys, Reservation, ReservationBoot,
+    ReservationIdentifier, Scope, ScopeError, ScopeId,
 };
 pub use server::{
     DropReason, Outcome, RecvCtx, Reply, ReplyDest, ServerConfig, boot_client_of, handle,
 };
-pub use store::{AllocSource, Allocation, LeaseStore, MemoryStore, allocate};
+pub use store::{
+    AllocSource, Allocation, LeaseStore, MemoryStore, Takeover, allocate, allocate_for,
+};

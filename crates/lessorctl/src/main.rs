@@ -121,7 +121,7 @@ enum ReservationsCommand {
     Add {
         #[arg(long)]
         scope: u32,
-        /// MAC 或 `opt61:` 前缀客户端标识。
+        /// 客户端标识：MAC、`id:<十六进制>`、`circuit:<端口|0x十六进制>` 或 `remote:<标识|0x十六进制>`。
         #[arg(long)]
         client: String,
         #[arg(long)]
@@ -137,6 +137,7 @@ enum ReservationsCommand {
     Rm {
         #[arg(long)]
         scope: u32,
+        /// 客户端标识：MAC、`id:<十六进制>`、`circuit:<端口|0x十六进制>` 或 `remote:<标识|0x十六进制>`。
         #[arg(long)]
         client: String,
     },
@@ -619,6 +620,39 @@ mod tests {
         assert!(Cli::try_parse_from(["lessorctl", "logs", "--mac", "aa:bb:cc:dd:ee:ff"]).is_ok());
         assert!(Cli::try_parse_from(["lessorctl", "audit", "--role", "operator"]).is_ok());
         assert!(Cli::try_parse_from(["lessorctl", "reservations", "list", "--scope", "1"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "lessorctl",
+                "reservations",
+                "add",
+                "--scope",
+                "1",
+                "--client",
+                "circuit:Ethernet1/17",
+                "--ip",
+                "192.168.88.50",
+                "--hostname",
+                "rack1-u17",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "lessorctl",
+                "reservations",
+                "rm",
+                "--scope",
+                "1",
+                "--client",
+                "circuit:Ethernet1/17",
+            ])
+            .is_ok()
+        );
+        assert_eq!(
+            encode_query_param("circuit:Ethernet1/17"),
+            "circuit%3AEthernet1%2F17"
+        );
+        assert_eq!(encode_query_param("remote:0x001b21"), "remote%3A0x001b21");
         assert!(Cli::try_parse_from(["lessorctl", "v6", "scopes"]).is_ok());
         assert!(Cli::try_parse_from(["lessorctl", "v6", "leases"]).is_ok());
         assert!(Cli::try_parse_from(["lessorctl", "config", "export"]).is_ok());

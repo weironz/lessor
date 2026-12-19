@@ -1713,3 +1713,307 @@ fn dynamic_pxe_client_gets_short_lease_while_http_os_and_reserved_keep_full_leas
         Some(86400)
     );
 }
+
+// ---------- Option 82 交换机端口绑定 & 硬件更换接管（RFC 3046） ----------
+
+fn with_opt82(mut m: Message, circuit: Option<&[u8]>, remote: Option<&[u8]>) -> Message {
+    use dhcproto::v4::relay::{RelayAgentInformation, RelayInfo};
+    let mut info = RelayAgentInformation::default();
+    if let Some(c) = circuit {
+        info.insert(RelayInfo::AgentCircuitId(c.to_vec()));
+    }
+    if let Some(r) = remote {
+        info.insert(RelayInfo::AgentRemoteId(r.to_vec()));
+    }
+    m.opts_mut().insert(DhcpOption::RelayAgentInformation(info));
+    m
+}
+
+#[test]
+fn option82_circuit_and_remote_id_reservations_match_echo_and_take_over_on_hardware_swap() {
+    let mut s = lab_scope();
+    let port_ip = ip(50);
+    let remote_ip = ip(51);
+    s.reservations.push(Reservation {
+        client: ClientId::CircuitId(b"Ethernet1/17".to_vec()),
+        ip: port_ip,
+        hostname: Some("rack1-u17".into()),
+        boot: None,
+    });
+    s.reservations.push(Reservation {
+        client: ClientId::RemoteId(vec![0x00, 0x1b, 0x21, 0xaa]),
+        ip: remote_ip,
+        hostname: Some("sw-edge".into()),
+        boot: None,
+    });
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    // 1. 旧服务器（MAC 1）插在 Ethernet1/17 上拿到保留 IP .50
+    let d1 = with_opt82(
+        req(MessageType::Discover, 1),
+        Some(b"Ethernet1/17"),
+        Some(b"tor-sw-01"),
+    );
+    let off1 = handle(&c, &mut t, &d1, ctx(100));
+    assert_eq!(off1.circuit_id(), Some("Ethernet1/17"));
+    assert_eq!(off1.remote_id(), Some("tor-sw-01"));
+    let off1_r = off1.reply().unwrap();
+    assert_eq!(off1_r.msg.yiaddr(), port_ip);
+    assert_eq!(
+        off1_r.alloc_source,
+        Some(lessor_core::AllocSource::Reservation)
+    );
+    assert_eq!(
+        off1_r.msg.opts().get(OptionCode::RelayAgentInformation),
+        d1.opts().get(OptionCode::RelayAgentInformation)
+    );
+
+    let r1 = with_opt82(
+        request_selecting(1, port_ip, SERVER),
+        Some(b"Ethernet1/17"),
+        Some(b"tor-sw-01"),
+    );
+    let ack1 = handle(&c, &mut t, &r1, ctx(101));
+    assert_eq!(msg_type(&ack1.reply().unwrap().msg), MessageType::Ack);
+    assert_eq!(
+        ack1.reply()
+            .unwrap()
+            .msg
+            .opts()
+            .get(OptionCode::RelayAgentInformation),
+        r1.opts().get(OptionCode::RelayAgentInformation)
+    );
+    assert_eq!(
+        t.get_by_ip(SID, port_ip).unwrap().client,
+        ClientId::Mac(MacAddr(mac(1)))
+    );
+
+    // 2. 硬件故障换主板：全新 MAC 2 + 全新 Option 61 DUID 插回 Ethernet1/17，
+    //    在旧租约远未到期（t=200 < 3701）时必须直接接管 .50！
+    let new_duid = vec![0xff, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+    let mut d2 = with_opt82(
+        req(MessageType::Discover, 2),
+        Some(b"Ethernet1/17"),
+        Some(b"tor-sw-01"),
+    );
+    d2.opts_mut()
+        .insert(DhcpOption::ClientIdentifier(new_duid.clone()));
+    let off2 = handle(&c, &mut t, &d2, ctx(200));
+    let off2_r = off2.reply().expect("硬件更换后应立即 OFFER 端口保留 IP");
+    assert_eq!(off2_r.msg.yiaddr(), port_ip);
+    assert_eq!(
+        off2_r.alloc_source,
+        Some(lessor_core::AllocSource::Reservation)
+    );
+
+    let mut r2 = with_opt82(
+        request_selecting(2, port_ip, SERVER),
+        Some(b"Ethernet1/17"),
+        Some(b"tor-sw-01"),
+    );
+    r2.opts_mut()
+        .insert(DhcpOption::ClientIdentifier(new_duid.clone()));
+    let ack2 = handle(&c, &mut t, &r2, ctx(201));
+    let ack2_r = ack2.reply().expect("硬件更换后应立即 ACK 端口保留 IP");
+    assert_eq!(msg_type(&ack2_r.msg), MessageType::Ack);
+    assert_eq!(ack2_r.msg.yiaddr(), port_ip);
+    let lease = t.get_by_ip(SID, port_ip).unwrap();
+    assert_eq!(lease.client, ClientId::Opt61(new_duid.clone()));
+    assert_eq!(lease.mac, Some(MacAddr(mac(2))));
+    assert!(
+        t.get_by_client(SID, &ClientId::Mac(MacAddr(mac(1))))
+            .is_none(),
+        "旧硬件索引必须清理"
+    );
+
+    // 3. Remote-ID 原始二进制字节也能匹配，并按 0x 十六进制暴露可读标签
+    let d3 = with_opt82(
+        req(MessageType::Discover, 3),
+        None,
+        Some(&[0x00, 0x1b, 0x21, 0xaa]),
+    );
+    let off3 = handle(&c, &mut t, &d3, ctx(300));
+    assert_eq!(off3.remote_id(), Some("0x001b21aa"));
+    assert_eq!(off3.reply().unwrap().msg.yiaddr(), remote_ip);
+
+    // 4. 即使命中 Option 82 端口保留，若 IP 处于 DECLINE 冲突隔离期仍须遵守隔离
+    let mut dec = req(MessageType::Decline, 2);
+    dec.opts_mut()
+        .insert(DhcpOption::ClientIdentifier(new_duid));
+    dec.opts_mut()
+        .insert(DhcpOption::RequestedIpAddress(port_ip));
+    dec.opts_mut().insert(DhcpOption::ServerIdentifier(SERVER));
+    assert!(matches!(
+        handle(&c, &mut t, &dec, ctx(400)),
+        lessor_core::Outcome::Handled(_)
+    ));
+    let d4 = with_opt82(req(MessageType::Discover, 4), Some(b"Ethernet1/17"), None);
+    assert_eq!(
+        handle(&c, &mut t, &d4, ctx(401)).drop_reason(),
+        Some(DropReason::PoolExhausted),
+        "DECLINE 隔离期内不得强行分配端口保留地址"
+    );
+}
+
+// ---------- 进阶与自定义 DHCPv4 选项线上字节验证 ----------
+
+/// 直接从编码后的 DHCPv4 线上报文提取所有 TLV 选项 `(code, bytes)`。
+fn parse_wire_options(msg: &Message) -> Vec<(u8, Vec<u8>)> {
+    use dhcproto::Encodable;
+    let wire = msg.to_vec().expect("应答报文应可正常编码");
+    assert!(wire.len() > 240);
+    assert_eq!(&wire[236..240], &[99, 130, 83, 99], "DHCP magic cookie");
+    let mut i = 240;
+    let mut out = Vec::new();
+    while i < wire.len() {
+        let code = wire[i];
+        i += 1;
+        if code == 0 {
+            continue;
+        }
+        if code == 255 {
+            break;
+        }
+        let len = usize::from(wire[i]);
+        i += 1;
+        out.push((code, wire[i..i + len].to_vec()));
+        i += len;
+    }
+    out
+}
+
+#[test]
+fn advanced_and_custom_dhcp_options_emit_exact_rfc_wire_bytes_in_offer_and_ack() {
+    use lessor_core::{CustomOption, CustomOptionKind, StaticRoute};
+
+    let mut s = lab_scope();
+    s.router = Some(ip(1));
+    s.ntp_servers = vec![ip(1), Ipv4Addr::new(10, 0, 0, 123)];
+    s.domain_search = vec!["lab.local".into(), "dc1.example.com.".into()];
+    s.static_routes = vec![
+        StaticRoute {
+            destination: Ipv4Addr::new(10, 17, 0, 0),
+            prefix: 16,
+            gateway: ip(254),
+        },
+        StaticRoute {
+            destination: Ipv4Addr::new(172, 16, 1, 128),
+            prefix: 25,
+            gateway: ip(253),
+        },
+    ];
+    s.custom_options = vec![
+        CustomOption {
+            code: 26,
+            kind: CustomOptionKind::U16,
+            value: "9000".into(),
+        },
+        CustomOption {
+            code: 150,
+            kind: CustomOptionKind::Ips,
+            value: "192.168.88.2, 192.168.88.3".into(),
+        },
+        CustomOption {
+            code: 224,
+            kind: CustomOptionKind::String,
+            value: "rack-a".into(),
+        },
+        CustomOption {
+            code: 225,
+            kind: CustomOptionKind::Hex,
+            value: "deadbeef".into(),
+        },
+        CustomOption {
+            code: 226,
+            kind: CustomOptionKind::U8,
+            value: "7".into(),
+        },
+        CustomOption {
+            code: 227,
+            kind: CustomOptionKind::U32,
+            value: "86400".into(),
+        },
+        CustomOption {
+            code: 228,
+            kind: CustomOptionKind::Ip,
+            value: "10.9.8.7".into(),
+        },
+    ];
+    assert_eq!(s.validate(), vec![]);
+
+    let c = ServerConfig::new(vec![s]);
+    let mut t = MemoryStore::new();
+
+    let off = handle(&c, &mut t, &req(MessageType::Discover, 1), ctx(100))
+        .reply()
+        .unwrap()
+        .clone();
+    let ack = handle(
+        &c,
+        &mut t,
+        &request_selecting(1, off.msg.yiaddr(), SERVER),
+        ctx(101),
+    )
+    .reply()
+    .unwrap()
+    .clone();
+
+    let want_opt42 = vec![192, 168, 88, 1, 10, 0, 0, 123];
+    let want_opt119 = [
+        &[3u8][..],
+        b"lab",
+        &[5],
+        b"local",
+        &[0],
+        &[3],
+        b"dc1",
+        &[7],
+        b"example",
+        &[3],
+        b"com",
+        &[0],
+    ]
+    .concat();
+    // 10.17.0.0/16 via 192.168.88.254 + 172.16.1.128/25 via 192.168.88.253 + 自动补默认路由 0/0 via 192.168.88.1
+    let want_opt121 = vec![
+        16, 10, 17, 192, 168, 88, 254, //
+        25, 172, 16, 1, 128, 192, 168, 88, 253, //
+        0, 192, 168, 88, 1,
+    ];
+
+    for (label, msg) in [("OFFER", &off.msg), ("ACK", &ack.msg)] {
+        let opts = parse_wire_options(msg);
+        let get = |code: u8| -> Option<&[u8]> {
+            opts.iter()
+                .find(|(c, _)| *c == code)
+                .map(|(_, v)| v.as_slice())
+        };
+        assert_eq!(get(42), Some(want_opt42.as_slice()), "{label} opt 42");
+        assert_eq!(get(119), Some(want_opt119.as_slice()), "{label} opt 119");
+        assert_eq!(get(121), Some(want_opt121.as_slice()), "{label} opt 121");
+        assert_eq!(
+            get(26),
+            Some(&[0x23, 0x28][..]),
+            "{label} opt 26 (MTU 9000)"
+        );
+        assert_eq!(
+            get(150),
+            Some(&[192, 168, 88, 2, 192, 168, 88, 3][..]),
+            "{label} opt 150"
+        );
+        assert_eq!(get(224), Some(&b"rack-a"[..]), "{label} opt 224");
+        assert_eq!(
+            get(225),
+            Some(&[0xde, 0xad, 0xbe, 0xef][..]),
+            "{label} opt 225"
+        );
+        assert_eq!(get(226), Some(&[7][..]), "{label} opt 226");
+        assert_eq!(
+            get(227),
+            Some(&86400u32.to_be_bytes()[..]),
+            "{label} opt 227"
+        );
+        assert_eq!(get(228), Some(&[10, 9, 8, 7][..]), "{label} opt 228");
+    }
+}
