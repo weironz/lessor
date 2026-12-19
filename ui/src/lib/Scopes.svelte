@@ -27,6 +27,11 @@
     router: '',
     leaseSecs: '',
     bootPolicy: 'all',
+    bootHttpUrl: '',
+    bootIpxeUrl: '',
+    bootFilename: '',
+    bootNextServer: '',
+    bootServerName: '',
   })
 
   const BOOT_POLICY_LABEL = {
@@ -89,8 +94,21 @@
       router: s.router ?? '',
       leaseSecs: String(s.leaseSecs ?? ''),
       bootPolicy: s.bootPolicy ?? 'all',
+      bootHttpUrl: s.boot?.httpUrl ?? '',
+      bootIpxeUrl: s.boot?.ipxeUrl ?? '',
+      bootFilename: s.boot?.filename ?? '',
+      bootNextServer: s.boot?.nextServer ?? '',
+      bootServerName: s.boot?.serverName ?? '',
     }
     if (!s.viaRelay) void loadLocalAddrs()
+  }
+
+  function clearBootDraft() {
+    draft.bootHttpUrl = ''
+    draft.bootIpxeUrl = ''
+    draft.bootFilename = ''
+    draft.bootNextServer = ''
+    draft.bootServerName = ''
   }
 
   function onServerChange(s) {
@@ -123,6 +141,21 @@
       router: router || null,
       leaseSecs,
       bootPolicy: draft.bootPolicy,
+    }
+    const nextBoot = {}
+    if (draft.bootHttpUrl.trim()) nextBoot.httpUrl = draft.bootHttpUrl.trim()
+    if (draft.bootIpxeUrl.trim()) nextBoot.ipxeUrl = draft.bootIpxeUrl.trim()
+    if (draft.bootFilename.trim()) nextBoot.filename = draft.bootFilename.trim()
+    if (draft.bootNextServer.trim()) nextBoot.nextServer = draft.bootNextServer.trim()
+    if (draft.bootServerName.trim()) nextBoot.serverName = draft.bootServerName.trim()
+    const bootChanged =
+      (nextBoot.httpUrl ?? '') !== (s.boot?.httpUrl ?? '') ||
+      (nextBoot.ipxeUrl ?? '') !== (s.boot?.ipxeUrl ?? '') ||
+      (nextBoot.filename ?? '') !== (s.boot?.filename ?? '') ||
+      (nextBoot.nextServer ?? '') !== (s.boot?.nextServer ?? '') ||
+      (nextBoot.serverName ?? '') !== (s.boot?.serverName ?? '')
+    if (bootChanged) {
+      body.boot = Object.keys(nextBoot).length > 0 ? nextBoot : null
     }
     if (!s.viaRelay && draft.serverKey) {
       const [addr, prefixText] = draft.serverKey.split('/')
@@ -309,6 +342,19 @@
                 <option value="suppressPxeBoot">PXE 仅发 IP（PXE 不下发引导选项）</option>
               </select>
             </label>
+            <details class="boot-edit">
+              <summary>网络引导参数（HTTP Boot / iPXE / PXE）</summary>
+              <div class="boot-fields">
+                <label>UEFI HTTP Boot URL<input bind:value={draft.bootHttpUrl} placeholder="http://10.2.40.1:8081/bootx64.efi" spellcheck="false" /></label>
+                <label>iPXE 脚本 URL<input bind:value={draft.bootIpxeUrl} placeholder="http://10.2.40.1:8081/boot.ipxe" spellcheck="false" /></label>
+                <label>PXE 引导文件名（Option 67）<input bind:value={draft.bootFilename} placeholder="ipxe.efi / bootx64.efi" spellcheck="false" /></label>
+                <div class="edit-row">
+                  <label>Next-Server（siaddr）<input bind:value={draft.bootNextServer} placeholder="10.2.40.1" spellcheck="false" /></label>
+                  <label>TFTP 服务器名（Option 66）<input bind:value={draft.bootServerName} placeholder="10.2.40.1" spellcheck="false" /></label>
+                </div>
+                <button type="button" class="chip" onclick={clearBootDraft}>清空全部引导参数</button>
+              </div>
+            </details>
             {#if s.viaRelay}
               <p class="hint">Relay 网段、前缀和服务方式不可原地修改；它们决定 giaddr 匹配规则，需新建作用域后再停用旧作用域。</p>
             {:else}
@@ -469,6 +515,10 @@
   .editor .chip:hover { border-color: var(--accent); color: var(--accent); }
   .editor .hint { margin: 2px 0 10px; font-size: 11.5px; color: var(--muted); line-height: 1.4; }
   .editor .warn-text { color: var(--warn); }
+  .boot-edit { margin: 4px 0 10px; }
+  .boot-edit summary { font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+  .boot-edit summary:hover { color: var(--ink); }
+  .boot-fields { margin-top: 8px; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; }
   .editor button {
     padding: 6px 10px; font: inherit; font-size: 12.5px; color: #fff;
     background: var(--accent); border: 1px solid var(--accent); border-radius: 4px; cursor: pointer;

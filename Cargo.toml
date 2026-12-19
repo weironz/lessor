@@ -31,7 +31,6 @@ socket2   = { version = "0.5", features = ["all"] }
 clap      = { version = "4", features = ["derive", "env"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow    = "1"
-ipnet     = { version = "2", features = ["serde"] }
 network-interface = "2"
 rust-embed = { version = "8", features = ["mime-guess"] }
 # bundled：自带 SQLite 源码一起编，不依赖目标机器上的系统库 ——

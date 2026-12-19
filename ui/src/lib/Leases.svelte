@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte'
   import {
+    addReservation,
     clearLeases,
     fmtAgo,
     fmtClock,
@@ -12,6 +13,9 @@
   let { leases = [], observing = false, onchange } = $props()
   const AUTO_PROBE_STALE_SECS = 30
   let busy = $state(null)
+  let pinning = $state(null)
+  let pinned = $state(new Set())
+  let notice = $state(null)
   let probing = $state(false)
   let clearing = $state(false)
   let confirmingClearAll = $state(false)
@@ -74,6 +78,36 @@
       err = e.message
     } finally {
       probing = false
+    }
+  }
+
+  function reservationClientFor(l) {
+    if (l.mac) return l.mac
+    if (l.client?.kind === 'mac') return l.client.value
+    if (l.client?.value) return `opt61:${l.client.value}`
+    return ''
+  }
+
+  async function pinLease(l) {
+    const client = reservationClientFor(l)
+    if (!client) return
+    const key = `${l.scopeId}/${l.ip}`
+    pinning = key
+    err = null
+    notice = null
+    try {
+      await addReservation(l.scopeId, {
+        client,
+        ip: l.ip,
+        hostname: l.hostname || undefined,
+      })
+      pinned = new Set([...pinned, key])
+      notice = `已将 ${client} 固定为 ${l.ip}`
+      onchange?.()
+    } catch (e) {
+      err = e.message
+    } finally {
+      pinning = null
     }
   }
 
@@ -172,6 +206,7 @@
 </script>
 
 {#if err}<p class="err">{err}</p>{/if}
+{#if notice}<p class="notice">{notice}</p>{/if}
 
 {#if leases.length === 0}
   <div class="empty">还没有租约。设备接上并发出 DHCP 请求后会出现在这里。</div>
@@ -296,7 +331,15 @@
                   <span class="muted">—</span>
                 {/if}
               </td>
-              <td>
+              <td class="row-acts">
+                {#if l.state !== 'declined' && l.state !== 'free' && reservationClientFor(l)}
+                  {@const key = `${l.scopeId}/${l.ip}`}
+                  <button
+                    disabled={pinning === key || busy === key || clearing}
+                    title="将该租约的 MAC 与 IP 一键保存为静态保留"
+                    onclick={() => pinLease(l)}
+                  >{pinning === key ? '固定中…' : pinned.has(key) ? '已固定' : '固定 IP'}</button>
+                {/if}
                 <button
                   class="danger"
                   disabled={busy === `${l.scopeId}/${l.ip}` || clearing}
@@ -319,6 +362,19 @@
     color: var(--danger);
     border-radius: var(--radius);
     font-size: 13px;
+  }
+  .notice {
+    margin: 0 0 12px;
+    padding: 8px 12px;
+    background: var(--ok-bg);
+    color: var(--ok);
+    border-radius: var(--radius);
+    font-size: 13px;
+  }
+  .row-acts {
+    display: flex;
+    gap: 6px;
+    white-space: nowrap;
   }
   .toolbar {
     display: flex;
