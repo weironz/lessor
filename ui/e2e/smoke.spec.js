@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import { expect, test } from '@playwright/test'
 
 const MOCK_URL = process.env.LESSOR_MOCK_URL || 'http://127.0.0.1:18089'
@@ -71,9 +72,12 @@ test.describe('Lessor UI Smoke E2E', () => {
     await page.locator('#iface').selectOption({ index: 2 })
     await expect(page.locator('#from')).toHaveValue('10.2.40.2')
 
-    // Expand advanced DHCP options in create form
+    // Expand advanced DHCP options in create form: verify default 4 identifiers, uncheck remote-id, raise circuit-id priority
     await page.locator('summary', { hasText: '高级 DHCP 选项' }).click()
-    await page.getByLabel('Option 82 端口 (circuit-id)').check()
+    await expect(page.getByLabel('Option 82 端口 (circuit-id)')).toBeChecked()
+    await expect(page.getByLabel('Option 82 交换机 (remote-id)')).toBeChecked()
+    await page.getByLabel('Option 82 交换机 (remote-id)').uncheck()
+    await page.getByRole('button', { name: '提高 circuit-id 优先级' }).click()
     await page.getByLabel('NTP 服务器（Option 42，逗号分隔）').fill('10.2.40.1, 10.2.40.2')
     await page.getByLabel('DNS 搜索域（Option 119，逗号分隔）').fill('lab.internal, prod.local')
 
@@ -225,9 +229,11 @@ test.describe('Lessor UI Smoke E2E', () => {
     await expect(card.locator('.ok-msg')).toContainText('已导入 2 条保留')
     await expect(card.locator('.list li', { hasText: 'circuit:Ethernet1/18' })).toBeVisible()
 
-    // Delete remote-id reservation
+    // Delete both remote-id and slash-containing circuit-id reservations (exercises URL-encoding on DELETE)
     await remoteRow.getByRole('button', { name: '删除' }).click()
     await expect(remoteRow).toHaveCount(0)
+    await circuitRow.getByRole('button', { name: '删除' }).click()
+    await expect(circuitRow).toHaveCount(0)
 
     expect(consoleErrors).toEqual([])
     expect(pageErrors).toEqual([])
@@ -305,47 +311,21 @@ test.describe('Lessor UI Smoke E2E', () => {
     await page.getByRole('button', { name: '保存 Webhook' }).click()
     await expect(page.getByText('已保存 1 条 Webhook 订阅')).toBeVisible()
 
-    // Config JSON export
+    // Config JSON export & round-trip import (uses exported JSON directly for live-backend compatibility)
     const downloadPromise = page.waitForEvent('download')
     await page.getByRole('button', { name: '导出 lessor-config.json' }).click()
     const download = await downloadPromise
     expect(download.suggestedFilename()).toBe('lessor-config.json')
     await expect(page.getByText('已导出 lessor-config.json')).toBeVisible()
 
-    // Config JSON import
-    const importPayload = JSON.stringify({
-      scopes: [
-        {
-          id: 1,
-          name: 'imported-scope',
-          enabled: true,
-          subnet: '192.168.88.0',
-          prefix: 24,
-          capacity: 100,
-          used: 0,
-          reservations: 0,
-          reservationIdentifiers: ['circuit-id', 'hw-address'],
-          poolStart: '192.168.88.100',
-          poolEnd: '192.168.88.199',
-          router: '192.168.88.1',
-          dns: [],
-          ntpServers: ['192.168.88.1'],
-          domainSearch: [],
-          staticRoutes: [],
-          customOptions: [],
-          leaseSecs: 86400,
-          serverIp: '192.168.88.1',
-          listenerPresent: true,
-          viaRelay: false,
-          bootPolicy: 'all',
-        },
-      ],
-      scopes6: [],
-      listeners: [{ serverIp: '192.168.88.1', iface: 'eth0' }],
-    })
-    await page.locator('textarea[placeholder*="lessor-config.json"]').fill(importPayload)
+    const exportedPath = await download.path()
+    expect(exportedPath).toBeTruthy()
+    const exportedJson = fs.readFileSync(exportedPath, 'utf8')
+    expect(() => JSON.parse(exportedJson)).not.toThrow()
+
+    await page.locator('textarea[placeholder*="lessor-config.json"]').fill(exportedJson)
     await page.getByRole('button', { name: '校验并导入配置' }).click()
-    await expect(page.getByText(/配置导入成功：IPv4 作用域 1 个/)).toBeVisible()
+    await expect(page.getByText(/配置导入成功：IPv4 作用域 \d+ 个/)).toBeVisible()
 
     // Verify audit log recorded our settings & config import operations
     await page.locator('nav button', { hasText: '实时日志' }).click()

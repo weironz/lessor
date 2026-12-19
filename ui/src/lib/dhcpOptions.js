@@ -21,7 +21,12 @@ export const RESERVATION_IDENTIFIERS = [
   },
 ]
 
-export const DEFAULT_RESERVATION_IDENTIFIERS = ['client-id', 'hw-address']
+export const DEFAULT_RESERVATION_IDENTIFIERS = [
+  'client-id',
+  'hw-address',
+  'circuit-id',
+  'remote-id',
+]
 
 const VALID_IDENTIFIER_SET = new Set(RESERVATION_IDENTIFIERS.map((item) => item.id))
 

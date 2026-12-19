@@ -663,7 +663,7 @@ const server = http.createServer(async (req, res) => {
         reservationIdentifiers:
           Array.isArray(body.reservationIdentifiers) && body.reservationIdentifiers.length > 0
             ? body.reservationIdentifiers
-            : ['client-id', 'hw-address'],
+            : ['client-id', 'hw-address', 'circuit-id', 'remote-id'],
         poolStart: body.poolStart || null,
         poolEnd: body.poolEnd || null,
         router: body.router ?? null,

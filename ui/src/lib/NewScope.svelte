@@ -5,7 +5,6 @@
   import { LINK_LABEL, createScope, getInterfaces, suggestPool } from './api.js'
   import DhcpOptionsEditor from './DhcpOptionsEditor.svelte'
   import {
-    DEFAULT_RESERVATION_IDENTIFIERS,
     buildAdvancedPayload,
     createAdvancedDraft,
   } from './dhcpOptions.js'
@@ -128,9 +127,7 @@
             router: c.addr,
             leaseSecs: Number(leaseSecs),
           }
-      if (JSON.stringify(adv.reservationIdentifiers) !== JSON.stringify(DEFAULT_RESERVATION_IDENTIFIERS)) {
-        body.reservationIdentifiers = adv.reservationIdentifiers
-      }
+      body.reservationIdentifiers = adv.reservationIdentifiers
       if (adv.ntpServers.length > 0) body.ntpServers = adv.ntpServers
       if (adv.domainSearch.length > 0) body.domainSearch = adv.domainSearch
       if (adv.staticRoutes.length > 0) body.staticRoutes = adv.staticRoutes

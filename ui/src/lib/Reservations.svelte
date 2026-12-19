@@ -8,7 +8,11 @@
     importReservationsCsv,
     patchReservation,
   } from './api.js'
-  import { classifyReservationClient, formatReservationClient } from './dhcpOptions.js'
+  import {
+    DEFAULT_RESERVATION_IDENTIFIERS,
+    classifyReservationClient,
+    formatReservationClient,
+  } from './dhcpOptions.js'
 
   let { scope, onchange } = $props()
 
@@ -37,7 +41,7 @@
   }
 
   const missingOpt82Id = $derived.by(() => {
-    const ids = scope?.reservationIdentifiers ?? ['client-id', 'hw-address']
+    const ids = scope?.reservationIdentifiers ?? DEFAULT_RESERVATION_IDENTIFIERS
     if (clientKind === 'circuit' && !ids.includes('circuit-id')) return 'circuit-id'
     if (clientKind === 'remote' && !ids.includes('remote-id')) return 'remote-id'
     return null
