@@ -1,9 +1,10 @@
-//! `lessorctl` 是面向 Ansible 等自动化工具的本机 API 客户端。
+//! `lessorctl` 是面向 Ansible / ZeroRack 等自动化工具的命令行客户端。
 //!
-//! DHCP socket 仍只由 `lessord` 持有：CLI 不另起一个服务端，也不复制发现
-//! 逻辑。它只调用稳定的 `/api/v1` 接口，因此桌面端、CLI 和未来 MCP 能得
-//! 到同一份作用域边界与 BMC 判定结果。
+//! DHCP socket 仍只由 `lessord` 持有：CLI 不另起服务端，而是统一调用稳定的
+//! `/api/*` 与 `/api/v1/*` 管理接口，覆盖设备发现、DHCP 事务日志、操作审计、
+//! 静态保留（含 CSV 批量导入导出）、DHCPv6 与配置备份恢复。
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ struct Cli {
     #[arg(long, env = "LESSOR_URL", default_value = "http://127.0.0.1:8080")]
     endpoint: String,
 
-    /// lessord 启动时设置 --token 后所需的管理令牌。
+    /// lessord 启用鉴权后所需的 Bearer 令牌（支持管理员 / 运维 / 只读三级令牌）。
     #[arg(long, env = "LESSOR_TOKEN", hide_env_values = true)]
     token: Option<String>,
 
@@ -33,6 +34,32 @@ struct Cli {
 enum Command {
     /// 查询或等待某个作用域中的已分类设备。
     Device(DeviceArgs),
+    /// 查询结构化 DHCP 事务日志（GET /api/logs）。
+    Logs {
+        #[arg(long)]
+        mac: Option<String>,
+        #[arg(long)]
+        scope: Option<u32>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// 查询管理操作审计日志（GET /api/audit）。
+    Audit {
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        method: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// 管理指定作用域的静态保留（列表 / 新增 / 删除 / CSV 批量导入导出）。
+    Reservations(ReservationsArgs),
+    /// 查询 DHCPv6 作用域与租约。
+    V6(V6Args),
+    /// 导出或导入完整 JSON 配置文件。
+    Config(ConfigArgs),
 }
 
 #[derive(Args)]
@@ -77,6 +104,91 @@ enum DeviceCommand {
     },
 }
 
+#[derive(Args)]
+struct ReservationsArgs {
+    #[command(subcommand)]
+    command: ReservationsCommand,
+}
+
+#[derive(Subcommand)]
+enum ReservationsCommand {
+    /// 列出作用域全部静态保留（JSON）。
+    List {
+        #[arg(long)]
+        scope: u32,
+    },
+    /// 新增或更新一条静态保留。
+    Add {
+        #[arg(long)]
+        scope: u32,
+        /// MAC 或 `opt61:` 前缀客户端标识。
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        ip: String,
+        #[arg(long)]
+        hostname: Option<String>,
+        #[arg(long)]
+        http_url: Option<String>,
+        #[arg(long)]
+        disable_boot: bool,
+    },
+    /// 删除一条静态保留。
+    Rm {
+        #[arg(long)]
+        scope: u32,
+        #[arg(long)]
+        client: String,
+    },
+    /// 批量导入 CSV 文件中的静态保留。
+    Import {
+        #[arg(long)]
+        scope: u32,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        replace: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 导出作用域静态保留为 CSV。
+    Export {
+        #[arg(long)]
+        scope: u32,
+    },
+}
+
+#[derive(Args)]
+struct V6Args {
+    #[command(subcommand)]
+    command: V6Command,
+}
+
+#[derive(Subcommand)]
+enum V6Command {
+    /// 列出所有 DHCPv6 作用域。
+    Scopes,
+    /// 列出所有 DHCPv6 租约（含 IA_NA 与 IA_PD）。
+    Leases,
+}
+
+#[derive(Args)]
+struct ConfigArgs {
+    #[command(subcommand)]
+    command: ConfigCommand,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// 导出完整 JSON 配置到 stdout。
+    Export,
+    /// 从本地 JSON 文件校验并导入完整配置。
+    Import {
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 #[value(rename_all = "lower")]
 enum DeviceKind {
@@ -117,6 +229,34 @@ fn is_loopback_endpoint(endpoint: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn encode_query_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn build_query(pairs: &[(&str, Option<String>)]) -> String {
+    let items: Vec<String> = pairs
+        .iter()
+        .filter_map(|(k, v)| {
+            v.as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|val| format!("{k}={}", encode_query_param(val)))
+        })
+        .collect();
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", items.join("&"))
+    }
+}
+
 impl ApiClient {
     fn new(endpoint: String, token: Option<String>) -> Result<Self> {
         let mut builder = Client::builder().timeout(Duration::from_secs(15));
@@ -141,7 +281,7 @@ impl ApiClient {
         }
     }
 
-    async fn response_json(&self, response: reqwest::Response) -> Result<Value> {
+    async fn response_text(&self, response: reqwest::Response) -> Result<String> {
         let status = response.status();
         let body = response.text().await.context("读取 lessord 响应失败")?;
         if !status.is_success() {
@@ -151,7 +291,53 @@ impl ApiClient {
                 .unwrap_or(body);
             bail!("lessord 返回 {status}: {detail}");
         }
+        Ok(body)
+    }
+
+    async fn response_json(&self, response: reqwest::Response) -> Result<Value> {
+        let status = response.status();
+        let body = self.response_text(response).await?;
+        if status == reqwest::StatusCode::NO_CONTENT || body.trim().is_empty() {
+            return Ok(json!({ "ok": true }));
+        }
         serde_json::from_str(&body).context("lessord 返回的不是有效 JSON")
+    }
+
+    async fn get_json(&self, path: &str) -> Result<Value> {
+        let response = self
+            .request(reqwest::Method::GET, path)
+            .send()
+            .await
+            .context("无法连接 lessord；请确认服务正在运行且 --endpoint 正确")?;
+        self.response_json(response).await
+    }
+
+    async fn get_text(&self, path: &str) -> Result<String> {
+        let response = self
+            .request(reqwest::Method::GET, path)
+            .send()
+            .await
+            .context("无法连接 lessord；请确认服务正在运行且 --endpoint 正确")?;
+        self.response_text(response).await
+    }
+
+    async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let response = self
+            .request(reqwest::Method::POST, path)
+            .json(body)
+            .send()
+            .await
+            .context("无法连接 lessord；请确认服务正在运行且 --endpoint 正确")?;
+        self.response_json(response).await
+    }
+
+    async fn delete_json(&self, path: &str) -> Result<Value> {
+        let response = self
+            .request(reqwest::Method::DELETE, path)
+            .send()
+            .await
+            .context("无法连接 lessord；请确认服务正在运行且 --endpoint 正确")?;
+        self.response_json(response).await
     }
 
     async fn discover(&self, scope: u32, scan_wait_ms: u64) -> Result<Value> {
@@ -188,12 +374,7 @@ impl ApiClient {
             path.push_str("?kind=");
             path.push_str(kind.as_api());
         }
-        let response = self
-            .request(reqwest::Method::GET, &path)
-            .send()
-            .await
-            .context("无法连接 lessord；请确认服务正在运行且 --endpoint 正确")?;
-        self.response_json(response).await
+        self.get_json(&path).await
     }
 }
 
@@ -227,7 +408,6 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let started = Instant::now();
             let timeout = Duration::from_secs(timeout);
             loop {
-                // POST /discover 响应已包含完整 /data/devices，直接按类型与 currentAddress 筛选，省去二次 GET
                 let devices = api.discover(scope, scan_wait_ms).await?;
                 if let Some(device) = pick_current_device(&devices, Some(kind)) {
                     print_json(device)?;
@@ -242,6 +422,123 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 tokio::time::sleep(sleep_for).await;
             }
         }
+        Command::Logs { mac, scope, limit } => {
+            let q = build_query(&[
+                ("mac", mac),
+                ("scopeId", scope.map(|s| s.to_string())),
+                ("limit", Some(limit.to_string())),
+            ]);
+            print_json(&api.get_json(&format!("/api/logs{q}")).await?)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Audit {
+            role,
+            method,
+            path,
+            limit,
+        } => {
+            let q = build_query(&[
+                ("role", role),
+                ("method", method),
+                ("path", path),
+                ("limit", Some(limit.to_string())),
+            ]);
+            print_json(&api.get_json(&format!("/api/audit{q}")).await?)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Reservations(ReservationsArgs { command }) => match command {
+            ReservationsCommand::List { scope } => {
+                print_json(
+                    &api.get_json(&format!("/api/scopes/{scope}/reservations"))
+                        .await?,
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+            ReservationsCommand::Add {
+                scope,
+                client,
+                ip,
+                hostname,
+                http_url,
+                disable_boot,
+            } => {
+                let mut body = json!({
+                    "client": client,
+                    "ip": ip,
+                    "hostname": hostname.unwrap_or_default(),
+                });
+                if disable_boot || http_url.is_some() {
+                    body["boot"] = json!({
+                        "disabled": disable_boot,
+                        "httpUrl": http_url,
+                    });
+                }
+                print_json(
+                    &api.post_json(&format!("/api/scopes/{scope}/reservations"), &body)
+                        .await?,
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+            ReservationsCommand::Rm { scope, client } => {
+                let enc = encode_query_param(&client);
+                print_json(
+                    &api.delete_json(&format!("/api/scopes/{scope}/reservations/{enc}"))
+                        .await?,
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+            ReservationsCommand::Import {
+                scope,
+                file,
+                replace,
+                dry_run,
+            } => {
+                let csv = std::fs::read_to_string(&file)
+                    .with_context(|| format!("无法读取 CSV 文件 {}", file.display()))?;
+                let body = json!({
+                    "csv": csv,
+                    "replace": replace,
+                    "dryRun": dry_run,
+                });
+                print_json(
+                    &api.post_json(&format!("/api/scopes/{scope}/reservations/import"), &body)
+                        .await?,
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+            ReservationsCommand::Export { scope } => {
+                let csv = api
+                    .get_text(&format!("/api/scopes/{scope}/reservations.csv"))
+                    .await?;
+                print!("{csv}");
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::V6(V6Args { command }) => match command {
+            V6Command::Scopes => {
+                print_json(&api.get_json("/api/v6/scopes").await?)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            V6Command::Leases => {
+                print_json(&api.get_json("/api/v6/leases").await?)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::Config(ConfigArgs { command }) => match command {
+            ConfigCommand::Export => {
+                let text = api.get_text("/api/config/export").await?;
+                println!("{text}");
+                Ok(ExitCode::SUCCESS)
+            }
+            ConfigCommand::Import { file } => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("无法读取配置文件 {}", file.display()))?;
+                let cfg: Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("{} 不是合法的 JSON 配置", file.display()))?;
+                print_json(&api.post_json("/api/config/import", &cfg).await?)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
     }
 }
 
@@ -302,5 +599,28 @@ mod tests {
         assert!(is_loopback_endpoint("http://localhost:8080"));
         assert!(is_loopback_endpoint("http://[::1]:8080"));
         assert!(!is_loopback_endpoint("http://10.0.0.1:8080"));
+    }
+
+    #[test]
+    fn query_builder_encodes_mac_and_path_filters() {
+        assert_eq!(
+            build_query(&[
+                ("mac", Some("aa:bb:cc:dd:ee:ff".into())),
+                ("scopeId", Some("1".into())),
+                ("limit", Some("50".into())),
+            ]),
+            "?mac=aa%3Abb%3Acc%3Add%3Aee%3Aff&scopeId=1&limit=50"
+        );
+        assert_eq!(build_query(&[("role", None)]), "");
+    }
+
+    #[test]
+    fn cli_parses_new_subcommands() {
+        assert!(Cli::try_parse_from(["lessorctl", "logs", "--mac", "aa:bb:cc:dd:ee:ff"]).is_ok());
+        assert!(Cli::try_parse_from(["lessorctl", "audit", "--role", "operator"]).is_ok());
+        assert!(Cli::try_parse_from(["lessorctl", "reservations", "list", "--scope", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["lessorctl", "v6", "scopes"]).is_ok());
+        assert!(Cli::try_parse_from(["lessorctl", "v6", "leases"]).is_ok());
+        assert!(Cli::try_parse_from(["lessorctl", "config", "export"]).is_ok());
     }
 }
