@@ -13,11 +13,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::addr::{ClientId, MacAddr};
 use crate::lease::{Lease, LeaseState, UnixTime};
-use crate::scope::{Scope, ScopeId};
+use crate::scope::{ClientKeys, Scope, ScopeId};
 
 #[derive(Debug, thiserror::Error)]
 #[error("lease storage unavailable")]
 pub struct StoreError;
+
+/// 认领静态保留地址时允许接管哪些“别人”的有效租约。
+///
+/// 默认（全空）等同普通 [`LeaseStore::try_claim`]：只有同一个客户端能续用。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Takeover {
+    /// 同一硬件 MAC 切换了客户端标识（如 UEFI → systemd-networkd DUID）时，
+    /// 允许接管该 MAC 持有的保留地址并回收旧租约。
+    pub mac: Option<MacAddr>,
+    /// 保留是按交换机端口（option 82 circuit-id / remote-id）命中的：地址属于端口，
+    /// 不属于硬件。换了主板 / 网卡的机器（全新 MAC 与客户端标识）插回同一端口时，
+    /// 允许回收旧硬件仍未到期的租约。DECLINE 隔离期仍然遵守。
+    pub port: bool,
+}
+
+impl Takeover {
+    /// 只允许同 MAC 接管。
+    pub fn same_mac(mac: Option<MacAddr>) -> Self {
+        Self {
+            mac: mac.filter(|m| !m.is_zero()),
+            port: false,
+        }
+    }
+
+    /// 允许同 MAC 接管，并允许端口保留接管任何旧硬件。
+    pub fn port(mac: Option<MacAddr>) -> Self {
+        Self {
+            mac: mac.filter(|m| !m.is_zero()),
+            port: true,
+        }
+    }
+}
 
 /// 租约存储。
 ///
@@ -40,14 +72,29 @@ pub trait LeaseStore {
     /// 写入或覆盖。实现必须维护好双向索引的一致性。
     fn insert(&mut self, lease: Lease);
 
-    /// 认领静态保留地址，并允许同一硬件 MAC 在切换客户端标识后平滑接管。
+    /// 认领静态保留地址，并按 [`Takeover`] 允许同 MAC 切换客户端标识、或端口保留
+    /// 的硬件更换平滑接管。共享存储必须重写成一条带条件的原子写。
     fn try_claim_for_reservation(
         &mut self,
         lease: Lease,
         now: UnixTime,
-        takeover_mac: Option<MacAddr>,
+        takeover: Takeover,
     ) -> Result<bool, StoreError> {
-        let _ = takeover_mac;
+        // 默认实现给独占访问的后端：先判断再写在 `&mut self` 期间是原子的。
+        if let Some(old) = self.try_get_by_ip(lease.scope_id, lease.ip)?
+            && !old.is_expired(now)
+            && old.state != LeaseState::Declined
+        {
+            let same_owner = old.client == lease.client
+                || takeover.mac.is_some_and(|m| old.hardware_mac() == Some(m));
+            if !same_owner {
+                if old.is_active(now) && !takeover.port {
+                    return Ok(false);
+                }
+                self.insert(lease);
+                return Ok(true);
+            }
+        }
         self.try_claim(lease, now)
     }
 
@@ -176,9 +223,9 @@ impl LeaseStore for MemoryStore {
         &mut self,
         lease: Lease,
         now: UnixTime,
-        takeover_mac: Option<MacAddr>,
+        takeover: Takeover,
     ) -> Result<bool, StoreError> {
-        let hw = takeover_mac.filter(|m| !m.is_zero());
+        let hw = takeover.mac.filter(|m| !m.is_zero());
         if let Some(old) = self.leases.get(&(lease.scope_id, lease.ip))
             && !old.is_expired(now)
         {
@@ -187,10 +234,12 @@ impl LeaseStore for MemoryStore {
             }
             let same_client = old.client == lease.client;
             let same_mac = hw.is_some_and(|m| old.hardware_mac() == Some(m));
-            if old.is_active(now) && !same_client && !same_mac {
+            let same_owner = same_client || same_mac;
+            // 端口保留：旧硬件已经不在这个端口上了，它的租约直接被新硬件覆盖
+            if old.is_active(now) && !same_owner && !takeover.port {
                 return Ok(false);
             }
-            if old.state == LeaseState::Bound && lease.state == LeaseState::Offered {
+            if same_owner && old.state == LeaseState::Bound && lease.state == LeaseState::Offered {
                 self.reclaim_same_owner_other_ips(
                     lease.scope_id,
                     lease.ip,
@@ -342,6 +391,33 @@ pub fn allocate<S, F>(
     mac: Option<MacAddr>,
     request: AddressRequest,
     now: UnixTime,
+    make_lease: F,
+) -> Result<Option<Allocation>, StoreError>
+where
+    S: LeaseStore + ?Sized,
+    F: FnMut(Ipv4Addr) -> Lease,
+{
+    allocate_for(
+        scope,
+        store,
+        &ClientKeys::new(client, mac),
+        request,
+        now,
+        make_lease,
+    )
+}
+
+/// [`allocate`] 的完整形式：除了 option 61 / MAC，还按请求里 option 82 的
+/// circuit-id / remote-id 匹配端口保留。
+///
+/// 按端口命中保留时以 [`Takeover::port`] 认领：换了硬件的机器插回同一端口，
+/// 旧硬件还没到期的租约直接被回收，而不是让新机器干等一整个租期。
+pub fn allocate_for<S, F>(
+    scope: &Scope,
+    store: &mut S,
+    keys: &ClientKeys<'_>,
+    request: AddressRequest,
+    now: UnixTime,
     mut make_lease: F,
 ) -> Result<Option<Allocation>, StoreError>
 where
@@ -349,23 +425,27 @@ where
     F: FnMut(Ipv4Addr) -> Lease,
 {
     let sid = scope.id;
-    let hw = mac.filter(|m| !m.is_zero()).or(match client {
-        ClientId::Mac(m) if !m.is_zero() => Some(*m),
-        _ => None,
-    });
+    let client = keys.client;
+    let hw = keys.hardware_mac();
 
     // 保留限制地址选择，但不能覆盖另一个客户端已经获得的租期。
     // 当作用域允许 hw-address 匹配时，同一硬件 MAC 切换客户端标识（如 UEFI →
     // systemd-networkd DUID）命中同一保留可接管原 MAC 持有的保留地址并清理旧租约。
-    if let Some(res) = scope.reservation_for(client, hw) {
+    // 按 option 82 端口命中时例外：端口上现在是谁，地址就是谁的。
+    if let Some((res, matched)) = scope.reservation_match(keys) {
         let ip = res.ip;
         let takeover_mac = scope
             .reservation_identifiers
             .contains(&crate::scope::ReservationIdentifier::HwAddress)
             .then_some(hw)
             .flatten();
+        let takeover = if matched.is_port_bound() {
+            Takeover::port(takeover_mac)
+        } else {
+            Takeover::same_mac(takeover_mac)
+        };
         return Ok((request.accepts(ip)
-            && store.try_claim_for_reservation(make_lease(ip), now, takeover_mac)?)
+            && store.try_claim_for_reservation(make_lease(ip), now, takeover)?)
         .then_some(Allocation {
             ip,
             source: AllocSource::Reservation,
@@ -452,7 +532,7 @@ mod tests {
             client: c.clone(),
             mac: match c {
                 ClientId::Mac(m) => Some(*m),
-                ClientId::Opt61(_) => None,
+                _ => None,
             },
             scope_id: sid,
             state: LeaseState::Bound,

@@ -347,6 +347,15 @@ struct NewScope {
     router: Option<Ipv4Addr>,
     #[serde(default)]
     dns: Vec<Ipv4Addr>,
+    domain: Option<String>,
+    #[serde(default)]
+    ntp_servers: Vec<Ipv4Addr>,
+    #[serde(default)]
+    domain_search: Vec<String>,
+    #[serde(default)]
+    static_routes: Vec<lessor_core::StaticRoute>,
+    #[serde(default)]
+    custom_options: Vec<lessor_core::CustomOption>,
     lease_secs: Option<u32>,
     #[serde(default)]
     via_relay: bool,
@@ -402,6 +411,14 @@ async fn post_scope(State(state): State<AppState>, Json(req): Json<NewScope>) ->
     scope.pools = vec![pool];
     scope.router = req.router;
     scope.dns = req.dns;
+    scope.domain = req
+        .domain
+        .map(|d| d.trim().to_owned())
+        .filter(|d| !d.is_empty());
+    scope.ntp_servers = req.ntp_servers;
+    scope.domain_search = req.domain_search;
+    scope.static_routes = req.static_routes;
+    scope.custom_options = req.custom_options;
     scope.via_relay = req.via_relay;
     scope.boot = req.boot.filter(|b| !b.is_empty());
     if let Some(policy) = req.boot_policy {
@@ -436,6 +453,12 @@ struct ScopePatchReq {
     #[serde(default, deserialize_with = "double_option")]
     router: Option<Option<Ipv4Addr>>,
     dns: Option<Vec<Ipv4Addr>>,
+    #[serde(default, deserialize_with = "double_option")]
+    domain: Option<Option<String>>,
+    ntp_servers: Option<Vec<Ipv4Addr>>,
+    domain_search: Option<Vec<String>>,
+    static_routes: Option<Vec<lessor_core::StaticRoute>>,
+    custom_options: Option<Vec<lessor_core::CustomOption>>,
     lease_secs: Option<u32>,
     reservation_identifiers: Option<Vec<lessor_core::ReservationIdentifier>>,
     /// 网络引导参数。显式传 null 可以整块清掉。
@@ -475,6 +498,11 @@ async fn patch_scope(
         pool,
         router: req.router,
         dns: req.dns,
+        domain: req.domain,
+        ntp_servers: req.ntp_servers,
+        domain_search: req.domain_search,
+        static_routes: req.static_routes,
+        custom_options: req.custom_options,
         lease_secs: req.lease_secs,
         reservation_identifiers: req.reservation_identifiers,
         boot: req.boot,
@@ -589,7 +617,7 @@ async fn get_reservations(State(state): State<AppState>, Path(id): Path<u32>) ->
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NewReservation {
-    /// MAC，或 `opt61:` 前缀的原始客户端标识
+    /// MAC、`id:` / `opt61:`、`circuit:` 或 `remote:` 客户端标识
     client: String,
     ip: Ipv4Addr,
     hostname: Option<String>,
@@ -607,19 +635,10 @@ struct ReservationPatchReq {
     boot: Option<Option<lessor_core::ReservationBoot>>,
 }
 
-/// 解析界面传来的客户端标识。裸 MAC 是常态，option 61 形式留给
-/// systemd-networkd / OpenBMC 那类发 DUID 的客户端。
+/// 解析界面 / API / CSV 传来的客户端标识。
+/// 支持 MAC、`id:<hex>`（及旧写法 `opt61:<hex>`）、`circuit:<文本|0xhex>`、`remote:<文本|0xhex>`。
 fn parse_client(s: &str) -> Option<lessor_core::ClientId> {
-    let trimmed = s.trim();
-    if let Some(hex) = trimmed
-        .strip_prefix("opt61:")
-        .or_else(|| trimmed.strip_prefix("id:"))
-    {
-        return crate::capture::from_hex(hex.trim())
-            .filter(|b| !b.is_empty())
-            .map(lessor_core::ClientId::Opt61);
-    }
-    trimmed.parse().ok().map(lessor_core::ClientId::Mac)
+    s.parse().ok()
 }
 
 async fn post_reservation(
@@ -628,7 +647,9 @@ async fn post_reservation(
     Json(req): Json<NewReservation>,
 ) -> Response {
     let Some(client) = parse_client(&req.client) else {
-        return bad_request("客户端标识要写成 MAC（ac:1f:6b:…）或 opt61:<十六进制>");
+        return bad_request(
+            "客户端标识要写成 MAC（ac:1f:6b:…）、id:<十六进制>、circuit:<端口|0x十六进制> 或 remote:<标识|0x十六进制>",
+        );
     };
     let r = lessor_core::scope::Reservation {
         client,
@@ -1157,9 +1178,17 @@ async fn get_reservations_csv(State(state): State<AppState>, Path(id): Path<u32>
             .and_then(|b| b.http_url.as_deref())
             .unwrap_or("");
         let disabled = r.boot.as_ref().is_some_and(|b| b.disabled);
+        let client_col = {
+            let s = r.client.to_string();
+            if s.contains(',') || s.contains('\n') || s.contains('\r') {
+                r.client.to_hex_label()
+            } else {
+                s
+            }
+        };
         csv.push_str(&format!(
             "{},{},{},{},{}\n",
-            r.client,
+            client_col,
             r.ip,
             host,
             http_url,
@@ -1858,6 +1887,11 @@ mod tests {
                 pool_end: None,
                 router: None,
                 dns: None,
+                domain: None,
+                ntp_servers: None,
+                domain_search: None,
+                static_routes: None,
+                custom_options: None,
                 lease_secs: None,
                 reservation_identifiers: None,
                 boot: None,
@@ -1876,6 +1910,11 @@ mod tests {
                     pool_end: Ipv4Addr::new(198, 51, 100, 20),
                     router: None,
                     dns: vec![],
+                    domain: None,
+                    ntp_servers: vec![],
+                    domain_search: vec![],
+                    static_routes: vec![],
+                    custom_options: vec![],
                     lease_secs: None,
                     via_relay: true,
                     boot: None,
@@ -2871,6 +2910,232 @@ mod tests {
             http_call(addr, "POST", "/api/config/import", Some(&exported)).await;
         assert_eq!(code, 200, "imp_body={imp_body}");
         assert!(imp_body.contains(r#""scopes":1"#));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn option82_reservations_advanced_options_and_sqlite_takeover_api_flow() {
+        use dhcproto::v4::relay::{RelayAgentInformation, RelayInfo};
+        use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode};
+
+        let sqlite = crate::sqlite::SqliteStore::open(std::path::Path::new(":memory:")).unwrap();
+        let state = AppState::new(crate::config::Config {
+            listeners: vec![Listener {
+                server_ip: Ipv4Addr::new(10, 60, 0, 1),
+                iface: None,
+            }],
+            scopes: Vec::new(),
+            ..Default::default()
+        })
+        .with_store(crate::state::Store::Sqlite(sqlite));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(server_state)).await;
+        });
+
+        // 1. POST /api/scopes 含所有进阶 DHCPv4 选项 + reservationIdentifiers
+        let create_payload = serde_json::json!({
+            "name": "rack-opt82",
+            "serverIp": "10.60.0.1",
+            "subnet": "10.60.0.0",
+            "prefix": 24,
+            "poolStart": "10.60.0.100",
+            "poolEnd": "10.60.0.120",
+            "router": "10.60.0.1",
+            "dns": ["10.60.0.53"],
+            "domain": "rack.internal",
+            "ntpServers": ["10.60.0.123"],
+            "domainSearch": ["rack.internal", "corp.example"],
+            "staticRoutes": [
+                { "destination": "10.99.0.0", "prefix": 16, "gateway": "10.60.0.254" }
+            ],
+            "customOptions": [
+                { "code": 26, "kind": "u16", "value": "9000" },
+                { "code": 224, "kind": "string", "value": "tor-a" }
+            ],
+            "viaRelay": true
+        })
+        .to_string();
+        let (code, _, body) = http_call(addr, "POST", "/api/scopes", Some(&create_payload)).await;
+        assert_eq!(code, 201, "body={body}");
+
+        // 2. GET /api/state 返回全部字段及默认 4 个 reservationIdentifiers
+        let (code, _, state_body) = http_call(addr, "GET", "/api/state", None).await;
+        assert_eq!(code, 200);
+        let st: serde_json::Value = serde_json::from_str(&state_body).unwrap();
+        let sc = &st["scopes"][0];
+        assert_eq!(
+            sc["reservationIdentifiers"],
+            serde_json::json!(["client-id", "hw-address", "circuit-id", "remote-id"])
+        );
+        assert_eq!(sc["domain"], "rack.internal");
+        assert_eq!(sc["ntpServers"], serde_json::json!(["10.60.0.123"]));
+        assert_eq!(
+            sc["domainSearch"],
+            serde_json::json!(["rack.internal", "corp.example"])
+        );
+        assert_eq!(sc["staticRoutes"][0]["destination"], "10.99.0.0");
+        assert_eq!(sc["staticRoutes"][0]["prefix"], 16);
+        assert_eq!(sc["staticRoutes"][0]["gateway"], "10.60.0.254");
+        assert_eq!(sc["customOptions"][0]["code"], 26);
+        assert_eq!(sc["customOptions"][0]["kind"], "u16");
+        assert_eq!(sc["customOptions"][0]["value"], "9000");
+
+        // 3. PATCH /api/scopes/1 拒绝保留选项编号（如 53 / 82），接受合法更新
+        let bad_patch = serde_json::json!({
+            "customOptions": [{ "code": 82, "kind": "hex", "value": "0102" }]
+        })
+        .to_string();
+        let (code, _, _) = http_call(addr, "PATCH", "/api/scopes/1", Some(&bad_patch)).await;
+        assert_eq!(code, 400);
+
+        let good_patch = serde_json::json!({
+            "ntpServers": ["10.60.0.123", "10.60.0.124"],
+            "customOptions": [{ "code": 150, "kind": "ip", "value": "10.60.0.2" }]
+        })
+        .to_string();
+        let (code, _, body) = http_call(addr, "PATCH", "/api/scopes/1", Some(&good_patch)).await;
+        assert_eq!(code, 204, "body={body}");
+
+        // 4. 先让旧主板 MAC 01 在 SQLite 下拿到 .100，再为端口 Ethernet1/17 钉死 .100 并执行硬件更换接管
+        let make_pkt =
+            |kind: MessageType, mac_last: u8, req_ip: Option<Ipv4Addr>, port: Option<&[u8]>| {
+                let mut m = Message::default();
+                m.set_opcode(Opcode::BootRequest)
+                    .set_giaddr(Ipv4Addr::new(10, 60, 0, 1))
+                    .set_chaddr(&[0x02, 0, 0, 0, 0, mac_last]);
+                m.opts_mut().insert(DhcpOption::MessageType(kind));
+                if let Some(ip) = req_ip {
+                    m.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                    m.opts_mut()
+                        .insert(DhcpOption::ServerIdentifier(Ipv4Addr::new(10, 60, 0, 1)));
+                }
+                if let Some(p) = port {
+                    let mut info = RelayAgentInformation::default();
+                    info.insert(RelayInfo::AgentCircuitId(p.to_vec()));
+                    info.insert(RelayInfo::AgentRemoteId(b"sw-leaf-01".to_vec()));
+                    m.opts_mut().insert(DhcpOption::RelayAgentInformation(info));
+                }
+                m
+            };
+        let srv_ip = Ipv4Addr::new(10, 60, 0, 1);
+        let d_old = make_pkt(MessageType::Discover, 1, None, Some(b"Ethernet1/17"));
+        let off_old = state.handle_packet(&d_old, srv_ip).await;
+        assert_eq!(
+            off_old.reply().unwrap().msg.yiaddr(),
+            Ipv4Addr::new(10, 60, 0, 100)
+        );
+        let r_old = make_pkt(
+            MessageType::Request,
+            1,
+            Some(Ipv4Addr::new(10, 60, 0, 100)),
+            Some(b"Ethernet1/17"),
+        );
+        assert_eq!(
+            state
+                .handle_packet(&r_old, srv_ip)
+                .await
+                .reply()
+                .unwrap()
+                .msg
+                .opts()
+                .msg_type(),
+            Some(MessageType::Ack)
+        );
+
+        // 通过 REST API 添加 Option 82 端口保留（绑定到当前端口已租出的 .100）
+        let add_res = serde_json::json!({
+            "client": "circuit:Ethernet1/17",
+            "ip": "10.60.0.100",
+            "hostname": "rack1-u17"
+        })
+        .to_string();
+        let (code, _, body) =
+            http_call(addr, "POST", "/api/scopes/1/reservations", Some(&add_res)).await;
+        assert_eq!(code, 201, "body={body}");
+
+        // PATCH /api/scopes/1/reservations/circuit%3AEthernet1%2F17 验证含斜杠的标识 URL 编码可更新
+        let patch_res = serde_json::json!({ "hostname": "rack1-u17-v2" }).to_string();
+        let (code, _, body) = http_call(
+            addr,
+            "PATCH",
+            "/api/scopes/1/reservations/circuit%3AEthernet1%2F17",
+            Some(&patch_res),
+        )
+        .await;
+        assert_eq!(code, 204, "body={body}");
+
+        // 新主板 MAC 02 接入同一端口 Ethernet1/17，通过 SQLite 原子接管 .100
+        let d_new = make_pkt(MessageType::Discover, 2, None, Some(b"Ethernet1/17"));
+        let off_new = state.handle_packet(&d_new, srv_ip).await;
+        assert_eq!(
+            off_new.reply().unwrap().msg.yiaddr(),
+            Ipv4Addr::new(10, 60, 0, 100)
+        );
+        let r_new = make_pkt(
+            MessageType::Request,
+            2,
+            Some(Ipv4Addr::new(10, 60, 0, 100)),
+            Some(b"Ethernet1/17"),
+        );
+        let ack_new = state.handle_packet(&r_new, srv_ip).await;
+        assert_eq!(
+            ack_new.reply().unwrap().msg.opts().msg_type(),
+            Some(MessageType::Ack)
+        );
+        let leases = state.leases().await;
+        assert_eq!(leases.len(), 1);
+        assert_eq!(
+            leases[0].mac,
+            Some(lessor_core::MacAddr([0x02, 0, 0, 0, 0, 2]))
+        );
+
+        // 5. GET /api/logs 返回 circuitId / remoteId 且支持按端口关键字过滤
+        let (code, _, logs_body) =
+            http_call(addr, "GET", "/api/logs?mac=Ethernet1%2F17&limit=10", None).await;
+        assert_eq!(code, 200);
+        let logs: Vec<serde_json::Value> = serde_json::from_str(&logs_body).unwrap();
+        assert!(!logs.is_empty());
+        assert_eq!(logs[0]["circuitId"], "Ethernet1/17");
+        assert_eq!(logs[0]["remoteId"], "sw-leaf-01");
+        assert_eq!(logs[0]["matchedReservation"], true);
+
+        // 6. CSV 批量导入导出 Option 82（含普通端口名、十六进制 remote-id 与含逗号的特殊端口名）
+        let csv_imp = serde_json::json!({
+            "csv": "client,ip,hostname,httpUrl,bootDisabled\nremote:0x001b21,10.60.0.51,sw-01,,false\ncircuit:0x4769312f302f312c763130,10.60.0.52,comma-port,,false\n",
+            "replace": false,
+            "dryRun": false
+        })
+        .to_string();
+        let (code, _, body) = http_call(
+            addr,
+            "POST",
+            "/api/scopes/1/reservations/import",
+            Some(&csv_imp),
+        )
+        .await;
+        assert_eq!(code, 200, "body={body}");
+
+        let (code, _, csv_out) =
+            http_call(addr, "GET", "/api/scopes/1/reservations.csv", None).await;
+        assert_eq!(code, 200);
+        assert!(csv_out.contains("circuit:Ethernet1/17,10.60.0.100,rack1-u17-v2"));
+        assert!(csv_out.contains("remote:0x001b21,10.60.0.51,sw-01"));
+        assert!(csv_out.contains("circuit:0x4769312f302f312c763130,10.60.0.52,comma-port"));
+
+        // 7. DELETE /api/scopes/1/reservations/circuit%3AEthernet1%2F17 成功删除
+        let (code, _, _) = http_call(
+            addr,
+            "DELETE",
+            "/api/scopes/1/reservations/circuit%3AEthernet1%2F17",
+            None,
+        )
+        .await;
+        assert_eq!(code, 204);
 
         server.abort();
     }

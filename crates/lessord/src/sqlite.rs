@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use lessor_core::lease::{Lease, LeaseState, UnixTime};
-use lessor_core::store::StoreError;
+use lessor_core::store::{StoreError, Takeover};
 use lessor_core::{ClientId, LeaseStore, MacAddr, ScopeId};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -108,7 +108,11 @@ impl SqliteStore {
         .context("创建 leases_by_mac 索引失败")?;
         conn.execute(
             "UPDATE leases SET mac = client
-             WHERE mac IS NULL AND client NOT LIKE 'id:%' AND client NOT LIKE 'opt61:%'",
+             WHERE mac IS NULL
+               AND client NOT LIKE 'id:%'
+               AND client NOT LIKE 'opt61:%'
+               AND client NOT LIKE 'circuit:%'
+               AND client NOT LIKE 'remote:%'",
             [],
         )
         .context("回填历史租约 MAC 失败")?;
@@ -170,7 +174,7 @@ impl SqliteStore {
                 .and_then(|s| s.parse::<MacAddr>().ok())
                 .or(match &parsed_client {
                     ClientId::Mac(m) => Some(*m),
-                    ClientId::Opt61(_) => None,
+                    _ => None,
                 });
         let state: String = row.get("state")?;
         Ok(Lease {
@@ -195,13 +199,7 @@ fn client_text(c: &ClientId) -> String {
 }
 
 fn parse_client(s: &str) -> ClientId {
-    if let Some(hex) = s.strip_prefix("id:").or_else(|| s.strip_prefix("opt61:"))
-        && let Some(b) = crate::capture::from_hex(hex).filter(|b| !b.is_empty())
-    {
-        return ClientId::Opt61(b);
-    }
     s.parse()
-        .map(ClientId::Mac)
         // 存进去的都是我们自己写的，解不出来说明文件被外部改过。
         // 退回一个原样保留的标识，至少不丢数据。
         .unwrap_or_else(|_| ClientId::Opt61(s.as_bytes().to_vec()))
@@ -230,11 +228,12 @@ impl SqliteStore {
         &mut self,
         lease: Lease,
         now: UnixTime,
-        takeover_mac: Option<MacAddr>,
+        takeover: Takeover,
     ) -> Result<bool, StoreError> {
         let client = client_text(&lease.client);
         let mac = lease.mac.map(|m| m.to_string());
-        let mac_filter = takeover_mac.filter(|m| !m.is_zero()).map(|m| m.to_string());
+        let mac_filter = takeover.mac.filter(|m| !m.is_zero()).map(|m| m.to_string());
+        let port_takeover: i64 = i64::from(takeover.port);
         let ip_str = lease.ip.to_string();
         let mut conn = self.lock();
         let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
@@ -262,8 +261,14 @@ impl SqliteStore {
                 OR leases.state = 'free'
                 OR (leases.state != 'declined'
                     AND (leases.client = excluded.client
-                         OR (?12 IS NOT NULL AND (leases.mac = ?12 OR leases.client = ?12)))
-                    AND NOT (leases.state = 'bound' AND excluded.state = 'offered'))",
+                         OR (?12 IS NOT NULL AND (COALESCE(leases.mac, '') = ?12 OR leases.client = ?12))
+                         OR ?13 != 0)
+                    AND NOT (
+                        (leases.client = excluded.client
+                         OR (?12 IS NOT NULL AND (COALESCE(leases.mac, '') = ?12 OR leases.client = ?12)))
+                        AND leases.state = 'bound'
+                        AND excluded.state = 'offered'
+                    ))",
             params![
                 lease.scope_id.0 as i64,
                 ip_str,
@@ -277,6 +282,7 @@ impl SqliteStore {
                 lease.last_seen as i64,
                 now as i64,
                 mac_filter,
+                port_takeover,
             ],
         );
         let changed = match result {
@@ -437,16 +443,16 @@ impl LeaseStore for SqliteStore {
     /// 或它已经过期且不在 DECLINE 隔离期内，才允许覆盖。判断与写入在
     /// 同一条语句里，两个实例并发执行时由数据库串行化，不会同时成功。
     fn try_claim(&mut self, lease: Lease, now: UnixTime) -> Result<bool, StoreError> {
-        self.claim_inner(lease, now, None)
+        self.claim_inner(lease, now, Takeover::default())
     }
 
     fn try_claim_for_reservation(
         &mut self,
         lease: Lease,
         now: UnixTime,
-        takeover_mac: Option<MacAddr>,
+        takeover: Takeover,
     ) -> Result<bool, StoreError> {
-        self.claim_inner(lease, now, takeover_mac)
+        self.claim_inner(lease, now, takeover)
     }
 
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {

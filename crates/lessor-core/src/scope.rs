@@ -6,6 +6,11 @@ use std::net::Ipv4Addr;
 use serde::{Deserialize, Serialize};
 
 use crate::addr::{ClientId, MacAddr, Range};
+pub use crate::options::{CustomOption, CustomOptionKind, StaticRoute};
+use crate::options::{
+    OPT_CLASSLESS_STATIC_ROUTE, OPT_DOMAIN_SEARCH, OPT_NTP_SERVERS, encode_classless_routes,
+    encode_domain_search, encode_ntp_servers,
+};
 
 /// 作用域的稳定标识。名字可以改，租约引用的是这个。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
@@ -24,12 +29,41 @@ pub enum ReservationIdentifier {
     ClientId,
     #[serde(rename = "hw-address")]
     HwAddress,
+    /// RFC 3046 option 82 sub-option 1（交换机端口 / 电路标识）
+    #[serde(rename = "circuit-id")]
+    CircuitId,
+    /// RFC 3046 option 82 sub-option 2（中继代理 / 交换机自身标识）
+    #[serde(rename = "remote-id")]
+    RemoteId,
 }
 
+impl ReservationIdentifier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClientId => "client-id",
+            Self::HwAddress => "hw-address",
+            Self::CircuitId => "circuit-id",
+            Self::RemoteId => "remote-id",
+        }
+    }
+
+    /// 按交换机端口（option 82）匹配。这类保留绑的是端口而不是硬件，
+    /// 触发“硬件更换接管”。
+    pub fn is_port_bound(self) -> bool {
+        matches!(self, Self::CircuitId | Self::RemoteId)
+    }
+}
+
+/// 默认先按 option 61、再按 MAC、最后按 option 82 的端口标识匹配。
+///
+/// 加上 circuit-id / remote-id 不影响旧配置：没有端口保留时这两项永远
+/// 匹配不到任何东西；而新建的端口保留开箱即用，不必再去改匹配顺序。
 pub fn default_reservation_identifiers() -> Vec<ReservationIdentifier> {
     vec![
         ReservationIdentifier::ClientId,
         ReservationIdentifier::HwAddress,
+        ReservationIdentifier::CircuitId,
+        ReservationIdentifier::RemoteId,
     ]
 }
 
@@ -85,6 +119,45 @@ impl ReservationBoot {
             ipxe_url: self.ipxe_url.clone().or(base.ipxe_url),
         };
         (!merged.is_empty()).then_some(merged)
+    }
+}
+
+/// 一个请求里可用来匹配静态保留的全部标识。
+#[derive(Clone, Copy, Debug)]
+pub struct ClientKeys<'a> {
+    /// option 61 或回退的 MAC
+    pub client: &'a ClientId,
+    /// 硬件 MAC（chaddr）
+    pub mac: Option<MacAddr>,
+    /// option 82 sub-option 1
+    pub circuit_id: Option<&'a [u8]>,
+    /// option 82 sub-option 2
+    pub remote_id: Option<&'a [u8]>,
+}
+
+impl<'a> ClientKeys<'a> {
+    pub fn new(client: &'a ClientId, mac: Option<MacAddr>) -> Self {
+        Self {
+            client,
+            mac,
+            circuit_id: None,
+            remote_id: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_relay(mut self, circuit_id: Option<&'a [u8]>, remote_id: Option<&'a [u8]>) -> Self {
+        self.circuit_id = circuit_id.filter(|b| !b.is_empty());
+        self.remote_id = remote_id.filter(|b| !b.is_empty());
+        self
+    }
+
+    /// 有效硬件 MAC：优先 chaddr，全零时回退到以太网类 ClientId。
+    pub fn hardware_mac(&self) -> Option<MacAddr> {
+        self.mac.filter(|m| !m.is_zero()).or(match self.client {
+            ClientId::Mac(m) if !m.is_zero() => Some(*m),
+            _ => None,
+        })
     }
 }
 
@@ -291,8 +364,29 @@ pub enum ScopeError {
     OfferLongerThanLease { offer: u32, lease: u32 },
     #[error("作用域没有任何可分配地址")]
     NoUsableAddresses,
-    #[error("静态保留匹配标识不能为空（至少包含 client-id 或 hw-address）")]
+    #[error(
+        "静态保留匹配标识不能为空（至少包含 client-id、hw-address、circuit-id 或 remote-id 之一）"
+    )]
     EmptyReservationIdentifiers,
+    #[error(
+        "保留 {client} 需要按 {identifier} 匹配，但 reservationIdentifiers 未启用 {identifier}，该保留永远不会生效"
+    )]
+    ReservationIdentifierDisabled {
+        client: ClientId,
+        identifier: &'static str,
+    },
+    #[error("NTP 服务器（option 42）配置不合法：{0}")]
+    InvalidNtpServers(String),
+    #[error("搜索域（option 119）配置不合法：{0}")]
+    InvalidDomainSearch(String),
+    #[error("静态路由（option 121）配置不合法：{0}")]
+    InvalidStaticRoutes(String),
+    #[error("自定义选项 {code} 是 DHCP 协议保留或由服务端管理的选项，不允许自定义")]
+    ReservedCustomOption { code: u8 },
+    #[error("自定义选项 {code} 重复配置了 {count} 次")]
+    DuplicateCustomOption { code: u8, count: usize },
+    #[error("自定义选项 {code} 不合法：{reason}")]
+    InvalidCustomOption { code: u8, reason: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -323,6 +417,23 @@ pub struct Scope {
     pub dns: Vec<Ipv4Addr>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub domain: Option<String>,
+    /// option 42（RFC 2132 §8.3）—— NTP 服务器
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ntp_servers: Vec<Ipv4Addr>,
+    /// option 119（RFC 3397）—— DNS 搜索域
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domain_search: Vec<String>,
+    /// option 121（RFC 3442）—— 无类静态路由。
+    ///
+    /// RFC 3442 规定客户端收到 option 121 时**必须忽略** option 3（router）。
+    /// 所以配了网关又没在这里写 `0.0.0.0/0` 时，下发时会自动补一条
+    /// 经网关的默认路由（见 [`Scope::effective_static_routes`]），否则客户端
+    /// 会丢掉默认网关。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_routes: Vec<StaticRoute>,
+    /// 自定义选项，按 `kind` 校验并编码；与专门字段同编号时以这里为准。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_options: Vec<CustomOption>,
     /// 这个网段的请求是经中继代理转过来的，本机在它上面没有地址。
     ///
     /// 跨网段服务靠中继（路由器上的 `ip helper-address`）：客户端网段的
@@ -366,6 +477,10 @@ impl Scope {
             router: None,
             dns: Vec::new(),
             domain: None,
+            ntp_servers: Vec::new(),
+            domain_search: Vec::new(),
+            static_routes: Vec::new(),
+            custom_options: Vec::new(),
             via_relay: false,
             lease_secs: 86400,
             offer_secs: 30,
@@ -386,6 +501,10 @@ impl Scope {
         self.extra_options
             .iter()
             .any(|(code, value)| *code == VENDOR_SPECIFIC && !value.is_empty())
+            || self
+                .custom_options
+                .iter()
+                .any(|c| c.code == VENDOR_SPECIFIC && c.encode().is_ok_and(|v| !v.is_empty()))
     }
 
     /// 引导参数的问题单独收集：`ScopeError` 是地址/租期那一类枚举，
@@ -460,30 +579,140 @@ impl Scope {
     }
 
     pub fn reservation_for(&self, client: &ClientId, mac: Option<MacAddr>) -> Option<&Reservation> {
-        let hw = mac.filter(|m| !m.is_zero()).or(match client {
-            ClientId::Mac(m) if !m.is_zero() => Some(*m),
-            _ => None,
-        });
+        self.reservation_match(&ClientKeys::new(client, mac))
+            .map(|(r, _)| r)
+    }
+
+    /// 同 [`Scope::reservation_match`]，只要保留本身。
+    pub fn reservation_for_keys(&self, keys: &ClientKeys<'_>) -> Option<&Reservation> {
+        self.reservation_match(keys).map(|(r, _)| r)
+    }
+
+    /// 按 `reservation_identifiers` 的顺序，依次用 option 61、硬件 MAC、
+    /// option 82 circuit-id、remote-id 匹配静态保留，返回命中的保留及其匹配方式。
+    pub fn reservation_match(
+        &self,
+        keys: &ClientKeys<'_>,
+    ) -> Option<(&Reservation, ReservationIdentifier)> {
+        let hw = keys.hardware_mac();
         for kind in &self.reservation_identifiers {
-            match kind {
+            let found = match kind {
                 ReservationIdentifier::ClientId => {
-                    if let Some(r) = self.reservations.iter().find(|r| &r.client == client) {
-                        return Some(r);
-                    }
+                    self.reservations.iter().find(|r| &r.client == keys.client)
                 }
-                ReservationIdentifier::HwAddress => {
-                    if let Some(m) = hw
-                        && let Some(r) = self
-                            .reservations
-                            .iter()
-                            .find(|r| r.client == ClientId::Mac(m))
-                    {
-                        return Some(r);
-                    }
-                }
+                ReservationIdentifier::HwAddress => hw.and_then(|m| {
+                    self.reservations
+                        .iter()
+                        .find(|r| r.client == ClientId::Mac(m))
+                }),
+                ReservationIdentifier::CircuitId => keys.circuit_id.and_then(|want| {
+                    self.reservations.iter().find(
+                        |r| matches!(&r.client, ClientId::CircuitId(b) if b.as_slice() == want),
+                    )
+                }),
+                ReservationIdentifier::RemoteId => keys.remote_id.and_then(|want| {
+                    self.reservations.iter().find(
+                        |r| matches!(&r.client, ClientId::RemoteId(b) if b.as_slice() == want),
+                    )
+                }),
+            };
+            if let Some(r) = found {
+                return Some((r, *kind));
             }
         }
         None
+    }
+
+    /// 实际下发的 option 121 路由：配置的路由，加上（必要时）经 `router` 的默认路由。
+    ///
+    /// RFC 3442：客户端同时收到 option 121 与 option 3 时必须忽略 option 3。
+    /// 不补这一条，配了几条内网路由的作用域会让所有客户端惄悄失去默认网关。
+    pub fn effective_static_routes(&self) -> Vec<StaticRoute> {
+        if self.static_routes.is_empty() {
+            return Vec::new();
+        }
+        let mut routes = self.static_routes.clone();
+        if let Some(gw) = self.router
+            && !routes.iter().any(|r| r.prefix == 0)
+        {
+            routes.push(StaticRoute::default_via(gw));
+        }
+        routes
+    }
+
+    /// 本作用域要在 OFFER / ACK 里下发的进阶选项 `(编号, 线上字节)`：
+    /// option 42、119、121 与自定义选项（后者排在最后，同编号时覆盖前者）。
+    ///
+    /// 编码失败的项（只可能来自绕过校验的配置）直接跳过 —— 宁可少发一个选项，
+    /// 也不能发出半截字节。
+    pub fn advanced_options(&self) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        if !self.ntp_servers.is_empty()
+            && let Ok(v) = encode_ntp_servers(&self.ntp_servers)
+        {
+            out.push((OPT_NTP_SERVERS, v));
+        }
+        if !self.domain_search.is_empty()
+            && let Ok(v) = encode_domain_search(&self.domain_search)
+        {
+            out.push((OPT_DOMAIN_SEARCH, v));
+        }
+        let routes = self.effective_static_routes();
+        if !routes.is_empty()
+            && let Ok(v) = encode_classless_routes(&routes)
+        {
+            out.push((OPT_CLASSLESS_STATIC_ROUTE, v));
+        }
+        for c in &self.custom_options {
+            if CustomOption::is_reserved_code(c.code) {
+                continue;
+            }
+            if let Ok(v) = c.encode() {
+                out.push((c.code, v));
+            }
+        }
+        out
+    }
+
+    /// 进阶选项（NTP / 搜索域 / 静态路由 / 自定义选项）的硬错误。
+    pub fn option_problems(&self) -> Vec<ScopeError> {
+        let mut errs = Vec::new();
+        if !self.ntp_servers.is_empty()
+            && let Err(e) = encode_ntp_servers(&self.ntp_servers)
+        {
+            errs.push(ScopeError::InvalidNtpServers(e));
+        }
+        if !self.domain_search.is_empty()
+            && let Err(e) = encode_domain_search(&self.domain_search)
+        {
+            errs.push(ScopeError::InvalidDomainSearch(e));
+        }
+        if !self.static_routes.is_empty() {
+            // 先报配置里写错的那条；都对再检查补上默认路由后的长度
+            if let Err(e) = encode_classless_routes(&self.static_routes)
+                .and_then(|_| encode_classless_routes(&self.effective_static_routes()))
+            {
+                errs.push(ScopeError::InvalidStaticRoutes(e));
+            }
+        }
+        let mut counts: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::new();
+        for c in &self.custom_options {
+            *counts.entry(c.code).or_default() += 1;
+            if CustomOption::is_reserved_code(c.code) {
+                errs.push(ScopeError::ReservedCustomOption { code: c.code });
+            } else if let Err(reason) = c.encode() {
+                errs.push(ScopeError::InvalidCustomOption {
+                    code: c.code,
+                    reason,
+                });
+            }
+        }
+        for (code, count) in counts {
+            if count > 1 {
+                errs.push(ScopeError::DuplicateCustomOption { code, count });
+            }
+        }
+        errs
     }
 
     /// 该地址是否被某个静态保留占着（用于避免动态分配踩到保留地址）。
@@ -715,6 +944,24 @@ impl Scope {
         if self.reservation_identifiers.is_empty() {
             errs.push(ScopeError::EmptyReservationIdentifiers);
         }
+
+        // 端口保留只能靠对应的标识匹配。只对 option 82 保留做这项检查 ——
+        // 旧配置里 MAC / option 61 保留配合裁剪过的标识列表是有意为之的用法。
+        for r in &self.reservations {
+            let needed = match r.client {
+                ClientId::CircuitId(_) => ReservationIdentifier::CircuitId,
+                ClientId::RemoteId(_) => ReservationIdentifier::RemoteId,
+                _ => continue,
+            };
+            if !self.reservation_identifiers.contains(&needed) {
+                errs.push(ScopeError::ReservationIdentifierDisabled {
+                    client: r.client.clone(),
+                    identifier: needed.as_str(),
+                });
+            }
+        }
+
+        errs.extend(self.option_problems());
 
         errs
     }
@@ -1057,5 +1304,178 @@ mod tests {
             ..Default::default()
         };
         assert!(!empty_url.problems().is_empty());
+    }
+
+    #[test]
+    fn option82_reservation_matching_and_identifier_validation() {
+        let mac = MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        let client = ClientId::Mac(mac);
+        let mut s = scope24();
+        assert_eq!(
+            s.reservation_identifiers,
+            vec![
+                ReservationIdentifier::ClientId,
+                ReservationIdentifier::HwAddress,
+                ReservationIdentifier::CircuitId,
+                ReservationIdentifier::RemoteId,
+            ]
+        );
+        s.reservations.push(Reservation {
+            client: ClientId::CircuitId(b"Ethernet1/17".to_vec()),
+            ip: ip(192, 168, 88, 50),
+            hostname: Some("rack1-u17".into()),
+            boot: None,
+        });
+        s.reservations.push(Reservation {
+            client: ClientId::RemoteId(vec![0x00, 0x1b, 0x21]),
+            ip: ip(192, 168, 88, 51),
+            hostname: Some("sw-01".into()),
+            boot: None,
+        });
+        assert_eq!(s.validate(), vec![]);
+
+        let keys = ClientKeys::new(&client, Some(mac))
+            .with_relay(Some(b"Ethernet1/17"), Some(&[0x00, 0x1b, 0x21]));
+        // 默认优先 circuit-id
+        let (r, id) = s.reservation_match(&keys).unwrap();
+        assert_eq!(r.ip, ip(192, 168, 88, 50));
+        assert_eq!(id, ReservationIdentifier::CircuitId);
+
+        // 调整顺序让 remote-id 优先
+        s.reservation_identifiers = vec![
+            ReservationIdentifier::RemoteId,
+            ReservationIdentifier::CircuitId,
+        ];
+        let (r, id) = s.reservation_match(&keys).unwrap();
+        assert_eq!(r.ip, ip(192, 168, 88, 51));
+        assert_eq!(id, ReservationIdentifier::RemoteId);
+
+        // 禁用 circuit-id 时校验报错
+        s.reservation_identifiers = vec![
+            ReservationIdentifier::ClientId,
+            ReservationIdentifier::HwAddress,
+            ReservationIdentifier::RemoteId,
+        ];
+        assert!(s.validate().iter().any(|e| matches!(
+            e,
+            ScopeError::ReservationIdentifierDisabled {
+                identifier: "circuit-id",
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn advanced_options_validate_encode_and_keep_json_backward_compatible() {
+        let mut s = scope24();
+        s.router = Some(ip(192, 168, 88, 1));
+        s.ntp_servers = vec![ip(192, 168, 88, 1)];
+        s.domain_search = vec!["lab.internal".into(), "prod.example".into()];
+        s.static_routes = vec![StaticRoute {
+            destination: ip(10, 10, 0, 0),
+            prefix: 16,
+            gateway: ip(192, 168, 88, 254),
+        }];
+        s.custom_options = vec![
+            CustomOption {
+                code: 43,
+                kind: CustomOptionKind::Hex,
+                value: "060108ff".into(),
+            },
+            CustomOption {
+                code: 150,
+                kind: CustomOptionKind::Ip,
+                value: "192.168.88.2".into(),
+            },
+        ];
+        assert_eq!(s.validate(), vec![]);
+        assert!(s.has_pxe_vendor_options());
+        // 自动补一条 0.0.0.0/0 经 router 的默认路由（RFC 3442）
+        let routes = s.effective_static_routes();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[1], StaticRoute::default_via(ip(192, 168, 88, 1)));
+
+        // 若已显式配了 /0 默认路由则不再重复补
+        s.static_routes
+            .push(StaticRoute::default_via(ip(192, 168, 88, 253)));
+        assert_eq!(s.effective_static_routes().len(), 2);
+
+        // JSON 省略空进阶字段以向后兼容旧配置
+        let minimal = scope24();
+        let j = serde_json::to_string(&minimal).unwrap();
+        assert!(!j.contains("ntpServers"));
+        assert!(!j.contains("domainSearch"));
+        assert!(!j.contains("staticRoutes"));
+        assert!(!j.contains("customOptions"));
+        assert!(!j.contains("reservationIdentifiers"));
+        let back: Scope = serde_json::from_str(&j).unwrap();
+        assert_eq!(
+            back.reservation_identifiers,
+            default_reservation_identifiers()
+        );
+
+        // 非法配置全部被 validate 拦截
+        let mut bad = scope24();
+        bad.ntp_servers = vec![Ipv4Addr::UNSPECIFIED];
+        bad.domain_search = vec!["bad_domain!".into()];
+        bad.static_routes = vec![StaticRoute {
+            destination: ip(10, 1, 2, 3),
+            prefix: 16,
+            gateway: ip(192, 168, 88, 1),
+        }];
+        bad.custom_options = vec![
+            CustomOption {
+                code: 53,
+                kind: CustomOptionKind::U8,
+                value: "5".into(),
+            },
+            CustomOption {
+                code: 82,
+                kind: CustomOptionKind::Hex,
+                value: "0102".into(),
+            },
+            CustomOption {
+                code: 224,
+                kind: CustomOptionKind::U16,
+                value: "99999".into(),
+            },
+            CustomOption {
+                code: 224,
+                kind: CustomOptionKind::U16,
+                value: "1234".into(),
+            },
+        ];
+        let errs = bad.validate();
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ScopeError::InvalidNtpServers(_)))
+        );
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ScopeError::InvalidDomainSearch(_)))
+        );
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ScopeError::InvalidStaticRoutes(_)))
+        );
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ScopeError::ReservedCustomOption { code: 53 }))
+        );
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ScopeError::ReservedCustomOption { code: 82 }))
+        );
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ScopeError::InvalidCustomOption { code: 224, .. }))
+        );
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            ScopeError::DuplicateCustomOption {
+                code: 224,
+                count: 2
+            }
+        )));
     }
 }

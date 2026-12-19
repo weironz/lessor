@@ -129,6 +129,11 @@ impl<'de> Deserialize<'de> for MacAddr {
 /// RFC 2131 规定：客户端若送了 option 61（client identifier），服务端必须用它
 /// 而不是 chaddr 来索引租约 —— 否则同一台机器换了网卡就会拿到不同的租约，
 /// 而 PXE 引导过程中固件和操作系统用的标识往往不同。
+///
+/// `CircuitId` / `RemoteId` 只出现在**静态保留**里（RFC 3046 option 82 的
+/// sub-option 1 / 2，由交换机 / 中继代理填写）：把地址绑在交换机端口上，
+/// 而不是绑在某块网卡上 —— 换了主板 / 网卡的机器插回同一个端口，照样拿回
+/// 规划好的地址。租约本身仍然按客户端自己的身份（option 61 / MAC）索引。
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "lowercase")]
 pub enum ClientId {
@@ -136,6 +141,12 @@ pub enum ClientId {
     Opt61(#[serde(with = "hex_bytes")] Vec<u8>),
     /// 回退到硬件地址
     Mac(MacAddr),
+    /// option 82 sub-option 1（Agent Circuit ID）原始字节，序列化为十六进制串
+    #[serde(rename = "circuit")]
+    CircuitId(#[serde(with = "hex_bytes")] Vec<u8>),
+    /// option 82 sub-option 2（Agent Remote ID）原始字节，序列化为十六进制串
+    #[serde(rename = "remote")]
+    RemoteId(#[serde(with = "hex_bytes")] Vec<u8>),
 }
 
 impl ClientId {
@@ -157,20 +168,128 @@ impl ClientId {
             _ => Self::Mac(mac),
         }
     }
+
+    /// 是不是绑在交换机端口（option 82）上的标识。
+    pub fn is_relay_agent_id(&self) -> bool {
+        matches!(self, Self::CircuitId(_) | Self::RemoteId(_))
+    }
+
+    /// 与 `Display` 相同，但 option 82 标识一律用 `0x` 十六进制形式。
+    ///
+    /// 用在 CSV 之类对逗号、引号敏感的场合：`circuit:Gi1/0/1,vlan10`
+    /// 这种可打印 ASCII 放进 CSV 会被拆成两列。十六进制形式同样能被
+    /// [`ClientId::from_str`] 解析回来。
+    pub fn to_hex_label(&self) -> String {
+        match self {
+            Self::CircuitId(raw) => format!("circuit:0x{}", hex_string(raw)),
+            Self::RemoteId(raw) => format!("remote:0x{}", hex_string(raw)),
+            other => other.to_string(),
+        }
+    }
+}
+
+fn hex_string(raw: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// option 82 sub-option 的可读形式（不带 `circuit:` / `remote:` 前缀）。
+///
+/// 非空、全是可打印且非空白的 ASCII（`0x21..=0x7e`）、且不以 `0x` 开头时
+/// 原样显示（交换机常见的 `Ethernet1/17`、`Gi1/0/24`）；否则显示 `0x` + 十六进制，
+/// 保证 [`ClientId::from_str`] 能无歧义地解析回同样的字节。
+pub fn relay_id_label(raw: &[u8]) -> String {
+    let printable = !raw.is_empty()
+        && raw.iter().all(|b| (0x21..=0x7e).contains(b))
+        && !(raw.len() >= 2 && raw[0] == b'0' && (raw[1] == b'x' || raw[1] == b'X'));
+    if printable {
+        // 已确认全是 ASCII
+        String::from_utf8_lossy(raw).into_owned()
+    } else {
+        format!("0x{}", hex_string(raw))
+    }
 }
 
 impl fmt::Display for ClientId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Mac(m) => write!(f, "{m}"),
-            Self::Opt61(raw) => {
-                write!(f, "id:")?;
-                for b in raw {
-                    write!(f, "{b:02x}")?;
-                }
-                Ok(())
-            }
+            Self::Opt61(raw) => write!(f, "id:{}", hex_string(raw)),
+            Self::CircuitId(raw) => write!(f, "circuit:{}", relay_id_label(raw)),
+            Self::RemoteId(raw) => write!(f, "remote:{}", relay_id_label(raw)),
         }
+    }
+}
+
+/// option 82 sub-option 与 option 61 的长度上限（DHCP 选项长度字段是 1 字节）。
+const MAX_ID_LEN: usize = 255;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error(
+    "不是合法的客户端标识: {0}（应为 MAC、id:<十六进制>、circuit:<文本|0x十六进制> 或 remote:<文本|0x十六进制>）"
+)]
+pub struct ParseClientIdError(pub String);
+
+fn parse_hex_strict(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
+        .collect()
+}
+
+/// `circuit:` / `remote:` 后面那一段：`0x` 开头按十六进制，否则按原样字节。
+fn parse_relay_id(rest: &str) -> Option<Vec<u8>> {
+    let rest = rest.trim();
+    let raw = match rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        Some(hex) => parse_hex_strict(hex)?,
+        None => rest.as_bytes().to_vec(),
+    };
+    (!raw.is_empty() && raw.len() <= MAX_ID_LEN).then_some(raw)
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+impl FromStr for ClientId {
+    type Err = ParseClientIdError;
+
+    /// 接受 `Display` 产出的全部形式（API、CSV 导入、`lessorctl` 共用）：
+    ///
+    /// - MAC：`ac:1f:6b:8e:00:01` 等 [`MacAddr`] 支持的写法
+    /// - option 61：`id:<十六进制>`（兼容旧写法 `opt61:<十六进制>`）
+    /// - option 82：`circuit:<文本>`、`circuit:0x<十六进制>`、`remote:<文本>`、
+    ///   `remote:0x<十六进制>`
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        let err = || ParseClientIdError(s.to_owned());
+        if let Some(rest) = strip_prefix_ci(trimmed, "circuit:") {
+            return parse_relay_id(rest).map(Self::CircuitId).ok_or_else(err);
+        }
+        if let Some(rest) = strip_prefix_ci(trimmed, "remote:") {
+            return parse_relay_id(rest).map(Self::RemoteId).ok_or_else(err);
+        }
+        if let Some(hex) =
+            strip_prefix_ci(trimmed, "id:").or_else(|| strip_prefix_ci(trimmed, "opt61:"))
+        {
+            return parse_hex_strict(hex.trim())
+                .filter(|b| b.len() <= MAX_ID_LEN)
+                .map(Self::Opt61)
+                .ok_or_else(err);
+        }
+        trimmed.parse().map(Self::Mac).map_err(|_| err())
     }
 }
 
@@ -369,6 +488,109 @@ mod tests {
             ClientId::from_parts(Some(&[32, 1, 2, 3, 4, 5, 6]), mac),
             ClientId::Opt61(_)
         ));
+    }
+
+    #[test]
+    fn option82_ids_roundtrip_through_json_with_backward_compatible_tags() {
+        let circuit = ClientId::CircuitId(b"Ethernet1/17".to_vec());
+        let remote = ClientId::RemoteId(vec![0x00, 0x1b, 0x21]);
+        assert_eq!(
+            serde_json::to_string(&circuit).unwrap(),
+            r#"{"kind":"circuit","value":"45746865726e6574312f3137"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&remote).unwrap(),
+            r#"{"kind":"remote","value":"001b21"}"#
+        );
+        for id in [circuit, remote] {
+            let j = serde_json::to_string(&id).unwrap();
+            assert_eq!(serde_json::from_str::<ClientId>(&j).unwrap(), id);
+        }
+        // 旧的标签不变
+        assert_eq!(
+            serde_json::from_str::<ClientId>(r#"{"kind":"mac","value":"01:02:03:04:05:06"}"#)
+                .unwrap(),
+            ClientId::Mac(MacAddr([1, 2, 3, 4, 5, 6]))
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientId>(r#"{"kind":"opt61","value":"ff01"}"#).unwrap(),
+            ClientId::Opt61(vec![0xff, 0x01])
+        );
+        assert!(serde_json::from_str::<ClientId>(r#"{"kind":"circuit","value":""}"#).is_err());
+    }
+
+    #[test]
+    fn option82_display_uses_ascii_only_when_unambiguous() {
+        assert_eq!(
+            ClientId::CircuitId(b"Ethernet1/17".to_vec()).to_string(),
+            "circuit:Ethernet1/17"
+        );
+        assert_eq!(
+            ClientId::RemoteId(b"sw-rack-07".to_vec()).to_string(),
+            "remote:sw-rack-07"
+        );
+        // 含空白 / 控制字符 / 非 ASCII → 十六进制
+        assert_eq!(
+            ClientId::CircuitId(b"Gi1/0/1 v10".to_vec()).to_string(),
+            "circuit:0x4769312f302f3120763130"
+        );
+        assert_eq!(
+            ClientId::CircuitId(vec![0x00, 0x04, 0x00, 0x0a, 0x01, 0x11]).to_string(),
+            "circuit:0x0004000a0111"
+        );
+        // 以 0x 开头的 ASCII 若原样显示，解析时会被当成十六进制 —— 必须转义
+        assert_eq!(
+            ClientId::RemoteId(b"0xdead".to_vec()).to_string(),
+            "remote:0x307864656164"
+        );
+        assert_eq!(relay_id_label(b"Eth1"), "Eth1");
+        assert_eq!(relay_id_label(&[0xff]), "0xff");
+    }
+
+    #[test]
+    fn client_id_parses_every_display_form() {
+        for id in [
+            ClientId::Mac(MacAddr([0xac, 0x1f, 0x6b, 0x8e, 0, 1])),
+            ClientId::Opt61(vec![0xff, 0x00, 0x01]),
+            ClientId::CircuitId(b"Ethernet1/17".to_vec()),
+            ClientId::CircuitId(vec![0, 4, 0, 10, 1, 0x11]),
+            ClientId::RemoteId(b"0xdead".to_vec()),
+            ClientId::RemoteId(b"has space".to_vec()),
+        ] {
+            assert_eq!(id.to_string().parse::<ClientId>().unwrap(), id, "{id}");
+            assert_eq!(id.to_hex_label().parse::<ClientId>().unwrap(), id, "{id}");
+        }
+        assert_eq!(
+            "circuit:0x0004000A0111".parse::<ClientId>().unwrap(),
+            ClientId::CircuitId(vec![0, 4, 0, 10, 1, 0x11])
+        );
+        assert_eq!(
+            " Remote:sw-07 ".parse::<ClientId>().unwrap(),
+            ClientId::RemoteId(b"sw-07".to_vec())
+        );
+        assert_eq!(
+            "opt61:ff01".parse::<ClientId>().unwrap(),
+            ClientId::Opt61(vec![0xff, 0x01])
+        );
+        for bad in [
+            "circuit:",
+            "remote:   ",
+            "circuit:0x",
+            "circuit:0xabc",
+            "remote:0xzz",
+            "id:",
+            "id:abc",
+            "zz:zz",
+            "",
+        ] {
+            assert!(bad.parse::<ClientId>().is_err(), "应当拒绝: {bad:?}");
+        }
+        let too_long = format!("circuit:{}", "a".repeat(256));
+        assert!(too_long.parse::<ClientId>().is_err());
+        assert_eq!(
+            ClientId::CircuitId(b"Gi1/0/1,vlan10".to_vec()).to_hex_label(),
+            "circuit:0x4769312f302f312c766c616e3130"
+        );
     }
 
     #[test]
