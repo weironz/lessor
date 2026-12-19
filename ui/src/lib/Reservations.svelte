@@ -8,6 +8,11 @@
     importReservationsCsv,
     patchReservation,
   } from './api.js'
+  import {
+    DEFAULT_RESERVATION_IDENTIFIERS,
+    classifyReservationClient,
+    formatReservationClient,
+  } from './dhcpOptions.js'
 
   let { scope, onchange } = $props()
 
@@ -15,6 +20,7 @@
   let loaded = $state(false)
   let loading = $state(false)
   let listSeq = 0
+  let clientKind = $state('mac')
   let client = $state('')
   let ip = $state('')
   let hostname = $state('')
@@ -26,6 +32,20 @@
   let csvText = $state('')
   let csvReplace = $state(false)
   let csvMsg = $state(null)
+
+  const CLIENT_PLACEHOLDER = {
+    mac: 'MAC，如 ac:1f:6b:8e:00:99',
+    circuit: '交换机端口 Circuit-ID，如 Ethernet1/17 或 0x010203',
+    remote: '交换机 Remote-ID，如 sw-rack01 或 0x001122334455',
+    opt61: 'Option 61 十六进制，如 01ac1f6b8e0099',
+  }
+
+  const missingOpt82Id = $derived.by(() => {
+    const ids = scope?.reservationIdentifiers ?? DEFAULT_RESERVATION_IDENTIFIERS
+    if (clientKind === 'circuit' && !ids.includes('circuit-id')) return 'circuit-id'
+    if (clientKind === 'remote' && !ids.includes('remote-id')) return 'remote-id'
+    return null
+  })
 
   function bootOverrideLabel(boot) {
     if (!boot) return null
@@ -74,8 +94,9 @@
     busy = true
     err = null
     try {
+      const formattedClient = formatReservationClient(clientKind, client)
       const body = {
-        client: client.trim(),
+        client: formattedClient,
         ip: ip.trim(),
         hostname: hostname.trim(),
       }
@@ -125,13 +146,13 @@
     }
   }
 
-  async function remove(target = client.trim()) {
+  async function remove(target = formatReservationClient(clientKind, client)) {
     if (!target) return
     busy = true
     err = null
     try {
       await deleteReservation(scope.id, target)
-      if (target === client.trim()) client = ''
+      if (target === formatReservationClient(clientKind, client)) client = ''
       await refreshList()
       onchange?.()
     } catch (e2) {
@@ -207,13 +228,13 @@
   </div>
   {#if csvOpen}
     <div class="csv-panel">
-      <p class="hint">每行格式：<code>MAC或opt61,IP,主机名,自定义httpUrl,禁网启(true/false)</code>（后三列可选）。</p>
+      <p class="hint">每行格式：<code>MAC / id: / circuit: / remote:,IP,主机名,自定义httpUrl,禁网启(true/false)</code>（后三列可选）。</p>
       <input type="file" accept=".csv,text/csv,text/plain" onchange={onCsvFile} />
       <textarea
         rows="4"
         bind:value={csvText}
         spellcheck="false"
-        placeholder="00:11:22:33:44:01,10.2.40.11,b200-01&#10;00:11:22:33:44:02,10.2.40.12,b200-02,,true"
+        placeholder="00:11:22:33:44:01,10.2.40.11,b200-01&#10;circuit:Ethernet1/17,10.2.40.17,rack1-u17"
       ></textarea>
       <label class="chk">
         <input type="checkbox" bind:checked={csvReplace} />
@@ -236,8 +257,12 @@
     <ul class="list">
       {#each items as item (`${item.client}-${item.ip}`)}
         {@const bootBadge = bootOverrideLabel(item.boot)}
+        {@const cliMeta = classifyReservationClient(item.client)}
         <li>
-          <span class="mono">{item.client}</span>
+          <span class="mono client-cell" title={item.client}>
+            <span class="tag" class:accent={cliMeta.tone === 'accent'}>{cliMeta.badge}</span>
+            {item.client}
+          </span>
           <span class="mono">{item.ip}</span>
           <span class="host" title={bootBadge?.title ?? ''}>
             {item.hostname ?? '—'}
@@ -268,7 +293,25 @@
   {/if}
 
   <form onsubmit={add}>
-    <input bind:value={client} spellcheck="false" placeholder="MAC，如 ac:1f:6b:8e:00:99" aria-label="客户端" />
+    <div class="row client-row">
+      <select class="kind-sel" bind:value={clientKind} aria-label="匹配方式">
+        <option value="mac">MAC 地址</option>
+        <option value="circuit">Option 82 端口 (Circuit-ID)</option>
+        <option value="remote">Option 82 交换机 (Remote-ID)</option>
+        <option value="opt61">Option 61 (Client-ID)</option>
+      </select>
+      <input
+        bind:value={client}
+        spellcheck="false"
+        placeholder={CLIENT_PLACEHOLDER[clientKind]}
+        aria-label="客户端"
+      />
+    </div>
+    {#if missingOpt82Id}
+      <p class="opt82-warn">
+        提示：当前作用域尚未在“编辑 → 高级 DHCP 选项”中勾选 <code>{missingOpt82Id}</code>，勾选后交换机端口绑定才会按 Option 82 命中。
+      </p>
+    {/if}
     <div class="row">
       <input bind:value={ip} spellcheck="false" placeholder="固定地址" aria-label="固定地址" />
       <input bind:value={hostname} spellcheck="false" placeholder="主机名（选填）" aria-label="主机名" />
@@ -288,11 +331,11 @@
         disabled={busy || !client.trim() || !ip.trim() || (bootMode === 'httpUrl' && !bootHttpUrl.trim())}
       >添加</button>
       <button type="button" class="ghost" disabled={busy || !client.trim()} onclick={() => remove()}>
-        按 MAC 删除
+        按标识删除
       </button>
     </div>
     <p class="hint">
-      发 DUID 而非 MAC 的客户端（如 systemd-networkd）用 <code>opt61:</code> 或 <code>id:</code> 前缀加十六进制。静态保留 IP 可设在动态池范围之外（只要在作用域子网内且合法），动态分配会自动避开所有保留 IP。
+      支持裸 MAC、<code>id:&lt;hex&gt;</code>（Option 61）、<code>circuit:&lt;端口或0x十六进制&gt;</code>（Option 82 Circuit-ID）与 <code>remote:&lt;交换机或0x十六进制&gt;</code>（Option 82 Remote-ID）。静态保留 IP 可设在动态池外，动态分配会自动避开。
     </p>
   </form>
 </div>
@@ -382,6 +425,33 @@
   .tag.warn {
     background: var(--warn-bg);
     color: var(--warn);
+  }
+  .tag.accent {
+    background: var(--accent-bg);
+    color: var(--accent);
+  }
+  .client-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .client-cell .tag {
+    margin-left: 0;
+    flex-shrink: 0;
+  }
+  .client-row .kind-sel {
+    width: 195px;
+    flex-shrink: 0;
+  }
+  .opt82-warn {
+    margin: -2px 0 8px;
+    padding: 6px 8px;
+    font-size: 11.5px;
+    color: var(--warn);
+    background: var(--warn-bg);
+    border: 1px solid var(--line);
+    border-radius: 4px;
   }
   input,
   select {

@@ -4,9 +4,22 @@
   let { packets = [], onclear } = $props()
 
   let view = $state('dhcp') // 'dhcp' | 'audit'
+  let keyword = $state('')
+  let resultFilter = $state('')
   let audit = $state([])
   let auditLoading = $state(false)
   let auditError = $state(null)
+
+  const filteredPackets = $derived.by(() => {
+    const q = keyword.trim().toLowerCase()
+    return packets.filter((p) => {
+      if (resultFilter && p.result !== resultFilter) return false
+      if (!q) return true
+      return [p.client, p.ip, p.request, p.result, p.detail, p.vendorClass, p.circuitId, p.remoteId]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q))
+    })
+  })
 
   const RESULT_STYLE = {
     OFFER: 'accent',
@@ -70,9 +83,30 @@
 </div>
 
 {#if view === 'dhcp'}
+  <div class="filters">
+    <input
+      type="search"
+      bind:value={keyword}
+      placeholder="筛选客户端 / IP / vendorClass / Option 82…"
+      aria-label="筛选报文日志"
+    />
+    <select bind:value={resultFilter} aria-label="按结果筛选">
+      <option value="">全部结果</option>
+      <option value="OFFER">OFFER</option>
+      <option value="ACK">ACK</option>
+      <option value="NAK">NAK</option>
+      <option value="DROP">DROP</option>
+      <option value="HANDLED">HANDLED</option>
+    </select>
+    {#if keyword.trim() || resultFilter}
+      <span class="muted filter-cnt">匹配 {filteredPackets.length} / {packets.length} 条</span>
+    {/if}
+  </div>
   <p class="hint muted">实时显示每个 DHCP 报文的处理结果。最多保留最近 300 条。</p>
   {#if packets.length === 0}
     <div class="empty">还没有报文。设备接上网线后这里会实时滚动。</div>
+  {:else if filteredPackets.length === 0}
+    <div class="empty">没有符合当前筛选条件的报文。</div>
   {:else}
     <div class="tablewrap">
       <table>
@@ -87,7 +121,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each packets as p, i (p._id ?? `${p.at}-${i}-${p.client}`)}
+          {#each filteredPackets as p, i (p._id ?? `${p.at}-${i}-${p.client}`)}
             <tr>
               <td class="mono muted">{fmtClock(p.at)}</td>
               <!--
@@ -98,6 +132,20 @@
               <td class="mono">
                 {p.client}
                 {#if p.vendorClass}<span class="vc" title={p.vendorClass}>{p.vendorClass}</span>{/if}
+                {#if p.circuitId || p.remoteId}
+                  <span class="opt82">
+                    {#if p.circuitId}
+                      <span class="opt82-tag" title={`Option 82 Circuit-ID: ${p.circuitId}`}>
+                        端口 {p.circuitId}
+                      </span>
+                    {/if}
+                    {#if p.remoteId}
+                      <span class="opt82-tag" title={`Option 82 Remote-ID: ${p.remoteId}`}>
+                        交换机 {p.remoteId}
+                      </span>
+                    {/if}
+                  </span>
+                {/if}
               </td>
               <td class="mono">{p.request}</td>
               <td>
@@ -170,9 +218,24 @@
     gap: 6px;
   }
   .seg button.active {
-    background: var(--accent-soft);
+    background: var(--accent-bg);
     border-color: var(--accent);
     color: var(--accent);
+  }
+  .filters {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .filters input {
+    min-width: 260px;
+    flex: 1;
+    max-width: 420px;
+  }
+  .filter-cnt {
+    font-size: 12px;
   }
   .hint {
     margin: 0 0 12px;
@@ -192,5 +255,23 @@
     white-space: nowrap;
     color: var(--muted);
     font-size: 11px;
+  }
+  .opt82 {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .opt82-tag {
+    display: inline-block;
+    max-width: 28ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 0 5px;
+    border-radius: 3px;
+    font-size: 10.5px;
+    background: var(--accent-bg);
+    color: var(--accent);
   }
 </style>

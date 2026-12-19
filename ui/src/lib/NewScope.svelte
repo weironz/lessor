@@ -3,6 +3,11 @@
   // 直连作用域由本机网卡推导；经中继的远端网段则显式填写。
   import { onMount } from 'svelte'
   import { LINK_LABEL, createScope, getInterfaces, suggestPool } from './api.js'
+  import DhcpOptionsEditor from './DhcpOptionsEditor.svelte'
+  import {
+    buildAdvancedPayload,
+    createAdvancedDraft,
+  } from './dhcpOptions.js'
 
   let { oncreated, oncancel = null, compact = false } = $props()
 
@@ -20,6 +25,7 @@
   // 默认 24 小时（86400 秒）：同时覆盖 18+ GiB 大镜像装机与常驻场景；
   // 动态 PXE 引导自动收敛为 10 分钟，且地址池紧张时服务端会自动探测并回收已离线旧租约。
   let leaseSecs = $state('86400')
+  let advDraft = $state(createAdvancedDraft())
   let busy = $state(false)
   let err = $state(null)
 
@@ -91,6 +97,12 @@
     const prefixNum = Number(relayPrefix.trim())
     const router = relayRouter.trim()
     const rName = relayName.trim()
+    const advResult = buildAdvancedPayload(advDraft)
+    if (!advResult.ok) {
+      err = advResult.error
+      return
+    }
+    const adv = advResult.payload
     busy = true
     err = null
     try {
@@ -115,6 +127,11 @@
             router: c.addr,
             leaseSecs: Number(leaseSecs),
           }
+      body.reservationIdentifiers = adv.reservationIdentifiers
+      if (adv.ntpServers.length > 0) body.ntpServers = adv.ntpServers
+      if (adv.domainSearch.length > 0) body.domainSearch = adv.domainSearch
+      if (adv.staticRoutes.length > 0) body.staticRoutes = adv.staticRoutes
+      if (adv.customOptions.length > 0) body.customOptions = adv.customOptions
       const created = await createScope(body)
       oncreated?.({
         scopeId: created.id,
@@ -210,6 +227,8 @@
         </div>
       </details>
 
+      <DhcpOptionsEditor bind:draft={advDraft} />
+
       {#if err}<p class="err">{err}</p>{/if}
 
       <button type="submit" disabled={busy || !poolStart.trim() || !poolEnd.trim() || !Number.isInteger(Number(leaseSecs)) || Number(leaseSecs) < 30 || (mode === 'direct' ? !picked : !relayListener || !relaySubnet.trim() || !relayPrefix.trim() || !relayRouter.trim())}>
@@ -231,7 +250,7 @@
   .wrap { display: grid; place-items: center; padding: 48px 16px; }
   .wrap.compact { place-items: stretch; padding: 0; margin-bottom: 18px; }
   .compact form { width: auto; padding: 20px; }
-  form { width: min(440px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 28px 30px; }
+  form { width: min(540px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 28px 30px; }
   h2 { margin: 0 0 4px; font-size: 18px; }
   .sub { margin: 0 0 22px; color: var(--muted); font-size: 14px; }
   label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }

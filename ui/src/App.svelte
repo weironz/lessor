@@ -144,6 +144,8 @@
             ip: e.assignedIp,
             detail: e.reason ?? (e.matchedReservation ? '命中静态保留' : undefined),
             vendorClass: e.vendorClass,
+            circuitId: e.circuitId,
+            remoteId: e.remoteId,
           }))
           .filter(
             (p) => !seen.has(`${p.at}|${p.client}|${p.request}|${p.result}|${p.ip ?? ''}`),
