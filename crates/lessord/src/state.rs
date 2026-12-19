@@ -163,6 +163,7 @@ pub fn alloc_source_text(s: AllocSource) -> &'static str {
 pub enum Store {
     Memory(MemoryStore),
     Sqlite(crate::sqlite::SqliteStore),
+    Postgres(crate::postgres::PostgresStore),
 }
 
 /// 存储 + 冲突探测结果。
@@ -229,6 +230,7 @@ impl LeaseStore for Store {
         match self {
             Self::Memory(s) => s.try_get_by_ip(scope, ip),
             Self::Sqlite(s) => s.try_get_by_ip(scope, ip),
+            Self::Postgres(s) => s.try_get_by_ip(scope, ip),
         }
     }
     fn try_get_by_client(
@@ -239,30 +241,35 @@ impl LeaseStore for Store {
         match self {
             Self::Memory(s) => s.try_get_by_client(scope, client),
             Self::Sqlite(s) => s.try_get_by_client(scope, client),
+            Self::Postgres(s) => s.try_get_by_client(scope, client),
         }
     }
     fn get_by_ip(&self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
         match self {
             Self::Memory(s) => s.get_by_ip(scope, ip),
             Self::Sqlite(s) => s.get_by_ip(scope, ip),
+            Self::Postgres(s) => s.get_by_ip(scope, ip),
         }
     }
     fn get_by_client(&self, scope: ScopeId, client: &lessor_core::ClientId) -> Option<Lease> {
         match self {
             Self::Memory(s) => s.get_by_client(scope, client),
             Self::Sqlite(s) => s.get_by_client(scope, client),
+            Self::Postgres(s) => s.get_by_client(scope, client),
         }
     }
     fn insert(&mut self, lease: Lease) {
         match self {
             Self::Memory(s) => s.insert(lease),
             Self::Sqlite(s) => s.insert(lease),
+            Self::Postgres(s) => s.insert(lease),
         }
     }
     fn try_claim(&mut self, lease: Lease, now: UnixTime) -> Result<bool, StoreError> {
         match self {
             Self::Memory(s) => s.try_claim(lease, now),
             Self::Sqlite(s) => s.try_claim(lease, now),
+            Self::Postgres(s) => s.try_claim(lease, now),
         }
     }
     fn try_claim_for_reservation(
@@ -274,30 +281,35 @@ impl LeaseStore for Store {
         match self {
             Self::Memory(s) => s.try_claim_for_reservation(lease, now, takeover_mac),
             Self::Sqlite(s) => s.try_claim_for_reservation(lease, now, takeover_mac),
+            Self::Postgres(s) => s.try_claim_for_reservation(lease, now, takeover_mac),
         }
     }
     fn remove(&mut self, scope: ScopeId, ip: Ipv4Addr) -> Option<Lease> {
         match self {
             Self::Memory(s) => s.remove(scope, ip),
             Self::Sqlite(s) => s.remove(scope, ip),
+            Self::Postgres(s) => s.remove(scope, ip),
         }
     }
     fn all(&self) -> Vec<Lease> {
         match self {
             Self::Memory(s) => s.all(),
             Self::Sqlite(s) => s.all(),
+            Self::Postgres(s) => s.all(),
         }
     }
     fn reap(&mut self, now: UnixTime) -> usize {
         match self {
             Self::Memory(s) => s.reap(now),
             Self::Sqlite(s) => s.reap(now),
+            Self::Postgres(s) => s.reap(now),
         }
     }
     fn clear_scope(&mut self, scope: ScopeId) -> usize {
         match self {
             Self::Memory(s) => s.clear_scope(scope),
             Self::Sqlite(s) => s.clear_scope(scope),
+            Self::Postgres(s) => s.clear_scope(scope),
         }
     }
 }
@@ -307,6 +319,7 @@ impl Store {
         match self {
             Self::Memory(s) => s.used_in(scope, now),
             Self::Sqlite(s) => s.used_in(scope, now),
+            Self::Postgres(s) => s.used_in(scope, now),
         }
     }
 }
@@ -1705,7 +1718,12 @@ impl AppState {
 
     pub async fn readiness(&self) -> crate::health::Readiness {
         use crate::health::{ListenerHealth, Readiness};
-        let (enabled_count, all_direct_have_listener, listeners, lease_store, sqlite_handle) = {
+        enum WriteProbe {
+            None,
+            Sqlite(crate::sqlite::SqliteStore),
+            Postgres(crate::postgres::PostgresStore),
+        }
+        let (enabled_count, all_direct_have_listener, listeners, lease_store, probe_handle) = {
             let g = self.inner.read().await;
             let enabled: Vec<_> = g
                 .server
@@ -1728,21 +1746,25 @@ impl AppState {
             let all_direct_have_listener = enabled
                 .iter()
                 .all(|s| s.via_relay || listeners.iter().any(|l| s.contains(l.server_ip)));
-            let (lease_store, sqlite_handle) = match &g.store.store {
-                Store::Memory(_) => ("memory", None),
-                Store::Sqlite(db) => ("sqlite", Some(db.clone())),
+            let (lease_store, probe_handle) = match &g.store.store {
+                Store::Memory(_) => ("memory", WriteProbe::None),
+                Store::Sqlite(db) => ("sqlite", WriteProbe::Sqlite(db.clone())),
+                Store::Postgres(db) => ("postgres", WriteProbe::Postgres(db.clone())),
             };
             (
                 enabled.len(),
                 all_direct_have_listener,
                 listeners,
                 lease_store,
-                sqlite_handle,
+                probe_handle,
             )
         };
-        let writable = match sqlite_handle {
-            None => true,
-            Some(db) => tokio::task::spawn_blocking(move || db.check_writable())
+        let writable = match probe_handle {
+            WriteProbe::None => true,
+            WriteProbe::Sqlite(db) => tokio::task::spawn_blocking(move || db.check_writable())
+                .await
+                .unwrap_or(false),
+            WriteProbe::Postgres(db) => tokio::task::spawn_blocking(move || db.check_writable())
                 .await
                 .unwrap_or(false),
         };

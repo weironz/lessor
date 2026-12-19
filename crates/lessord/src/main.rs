@@ -12,6 +12,7 @@ mod dhcp;
 mod discovery_refresh;
 mod health;
 mod link_watch;
+mod postgres;
 mod service;
 mod sqlite;
 mod state;
@@ -141,8 +142,18 @@ struct Cli {
 
     /// 租约落到这个 sqlite 文件，重启不丢。常驻部署应当给上。
     /// 不给则租约只在内存里 —— 现场临时用正合适，关了不留痕。
-    #[arg(long, value_name = "路径")]
+    #[arg(long, value_name = "路径", conflicts_with = "lease_pg")]
     lease_db: Option<PathBuf>,
+
+    /// 共享 PostgreSQL 租约库连接串（企业常驻多实例 HA）。与 `--lease-db` 互斥。
+    /// 例：postgres://lessor:pass@10.0.0.5:5432/lessor
+    #[arg(
+        long,
+        value_name = "DSN",
+        env = "LESSOR_LEASE_PG",
+        conflicts_with = "lease_db"
+    )]
+    lease_pg: Option<String>,
 
     /// 注册成 Linux systemd 系统服务后退出（Windows 请用 NSSM / WinSW / 任务计划程序托管）。
     /// 其余参数会被记进服务的启动命令行。
@@ -205,6 +216,7 @@ struct Started {
     token: Option<String>,
     open: bool,
     lease_db: Option<PathBuf>,
+    lease_pg: Option<String>,
     config_path: Option<PathBuf>,
     no_probe: bool,
     idle_exit: Option<u64>,
@@ -340,6 +352,7 @@ impl Cli {
             token: self.token.clone(),
             open: self.open,
             lease_db: self.lease_db.clone(),
+            lease_pg: self.lease_pg.clone(),
             config_path: self.config.clone(),
             no_probe: self.no_probe,
             idle_exit: self.idle_exit,
@@ -447,6 +460,7 @@ async fn main() -> Result<()> {
         token,
         open,
         lease_db,
+        lease_pg,
         config_path,
         no_probe,
         idle_exit,
@@ -564,6 +578,16 @@ async fn main() -> Result<()> {
         let restored = store.count();
         state = state.with_store(state::Store::Sqlite(store));
         info!(db = %path.display(), leases = restored, "租约持久化已启用");
+    } else if let Some(dsn) = &lease_pg {
+        let store = postgres::PostgresStore::connect(dsn)
+            .with_context(|| format!("PostgreSQL 租约库 {} 不可用", postgres::redact_dsn(dsn)))?;
+        let restored = store.count();
+        state = state.with_store(state::Store::Postgres(store));
+        info!(
+            db = %postgres::redact_dsn(dsn),
+            leases = restored,
+            "共享 PostgreSQL HA 租约存储已启用"
+        );
     }
 
     let mut tasks = tokio::task::JoinSet::new();
