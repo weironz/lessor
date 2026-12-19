@@ -20,6 +20,8 @@
 
 ## M9 · 真机 BMC 验证（现场形态发布 gate）
 
+详细执行步骤与验收记录表见 [docs/m9-bmc-verification.md](docs/m9-bmc-verification.md)。
+
 **前置风险要先认**：真机 BMC 行为全部未验证（现有矩阵是 VMware 固件 +
 Linux 客户端）。若 B300 出厂 DHCP 关闭，"插线即得"第一步不成立 ——
 兜底是 discovery（RMCP + 邻居表），本来就为不来要地址的机器设计。
