@@ -11,6 +11,7 @@
 //!   都不会发生嵌套 runtime panic。
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -19,7 +20,10 @@ use anyhow::{Context, Result, anyhow};
 use lessor_core::lease::{Lease, LeaseState, UnixTime};
 use lessor_core::store::StoreError;
 use lessor_core::{ClientId, LeaseStore, MacAddr, ScopeId};
-use tokio_postgres::{Client, NoTls, Row};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use tokio_postgres::{Client, Row};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -57,6 +61,12 @@ CREATE INDEX IF NOT EXISTS leases6_by_client ON leases6 (scope_id, duid, iaid);
 CREATE TABLE IF NOT EXISTS lessor_write_probe (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
     value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lessor_config (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    version     BIGINT NOT NULL,
+    config_json TEXT   NOT NULL,
+    updated_at  BIGINT NOT NULL
 );
 ";
 
@@ -145,6 +155,17 @@ enum PgCommand {
         now: UnixTime,
         reply: mpsc::Sender<Result<u64, StoreError>>,
     },
+    LoadConfig {
+        reply: mpsc::Sender<Result<Option<(u64, String)>, StoreError>>,
+    },
+    SaveConfig {
+        config_json: String,
+        updated_at: UnixTime,
+        reply: mpsc::Sender<Result<u64, StoreError>>,
+    },
+    ConfigVersion {
+        reply: mpsc::Sender<Result<Option<u64>, StoreError>>,
+    },
 }
 
 /// 多实例共享的 PostgreSQL 租约存储句柄（可廉价克隆、跨线程安全）。
@@ -156,10 +177,16 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
-    /// 连接 PostgreSQL 并初始化租约表结构。
+    /// 连接 PostgreSQL（支持 `sslmode=disable|prefer|require`）并初始化表结构。
     ///
     /// 连接失败或表结构初始化失败时立刻报错退出，不静默降级到内存。
+    #[cfg(test)]
     pub fn connect(dsn: &str) -> Result<Self> {
+        Self::connect_with_ca(dsn, None)
+    }
+
+    /// 连接 PostgreSQL，支持 `sslmode=disable|prefer|require` 及可选自签名 CA 证书（PEM）。
+    pub fn connect_with_ca(dsn: &str, ca_cert: Option<&Path>) -> Result<Self> {
         let dsn_owned = dsn.trim().to_owned();
         if dsn_owned.is_empty() {
             anyhow::bail!("PostgreSQL 连接串不能为空");
@@ -167,6 +194,7 @@ impl PostgresStore {
         // 先校验语法，免得把错误埋到后台线程里。
         let _parsed: tokio_postgres::Config =
             dsn_owned.parse().context("PostgreSQL 连接串格式不合法")?;
+        let tls_config = build_tls_config(ca_cert)?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<PgCommand>();
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
@@ -187,7 +215,7 @@ impl PostgresStore {
                     }
                 };
                 rt.block_on(async move {
-                    let initial = match connect_and_init(&dsn_owned).await {
+                    let initial = match connect_and_init(&dsn_owned, &tls_config).await {
                         Ok(client) => {
                             let _ = init_tx.send(Ok(()));
                             Some(client)
@@ -197,7 +225,7 @@ impl PostgresStore {
                             return;
                         }
                     };
-                    worker_loop(dsn_owned, initial, cmd_rx, wf_worker).await;
+                    worker_loop(dsn_owned, tls_config, initial, cmd_rx, wf_worker).await;
                 });
             })
             .context("无法启动 PostgreSQL 租约存储线程")?;
@@ -211,6 +239,32 @@ impl PostgresStore {
             write_failed,
             last_probe: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// 读取共享配置快照（版本号 + JSON）。库中尚未存配置时返回 `Ok(None)`。
+    pub fn load_shared_config(&self) -> Result<Option<(u64, String)>, StoreError> {
+        self.send_cmd(|reply| PgCommand::LoadConfig { reply })
+            .unwrap_or(Err(StoreError))
+    }
+
+    /// 写入共享配置并递增版本号，同时发出 `pg_notify('lessor_config_changed', ...)`。
+    pub fn save_shared_config(
+        &self,
+        config_json: String,
+        updated_at: UnixTime,
+    ) -> Result<u64, StoreError> {
+        self.send_cmd(|reply| PgCommand::SaveConfig {
+            config_json,
+            updated_at,
+            reply,
+        })
+        .unwrap_or(Err(StoreError))
+    }
+
+    /// 查询当前共享配置版本号（单行主键查询，供后台轮询检测变更）。
+    pub fn shared_config_version(&self) -> Result<Option<u64>, StoreError> {
+        self.send_cmd(|reply| PgCommand::ConfigVersion { reply })
+            .unwrap_or(Err(StoreError))
     }
 
     fn send_cmd<T>(&self, make: impl FnOnce(mpsc::Sender<T>) -> PgCommand) -> Option<T> {
@@ -288,9 +342,39 @@ pub fn redact_dsn(dsn: &str) -> String {
         .join(" ")
 }
 
-async fn connect_raw(dsn: &str) -> Result<Client> {
+fn build_tls_config(ca_cert: Option<&Path>) -> Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_cert {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
+            .with_context(|| format!("无法读取 PostgreSQL CA 证书 {}", path.display()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| format!("解析 PostgreSQL CA 证书 {} 失败", path.display()))?;
+        if certs.is_empty() {
+            anyhow::bail!(
+                "PostgreSQL CA 证书文件 {} 不包含有效 PEM 证书",
+                path.display()
+            );
+        }
+        for cert in certs {
+            roots
+                .add(cert)
+                .context("加载 PostgreSQL CA 证书到信任库失败")?;
+        }
+    }
+    #[expect(deprecated)] // rustls 0.23 在不引入 aws-lc-rs C 依赖时使用已有的 ring provider
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("初始化 rustls 协议版本失败")?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+async fn connect_raw(dsn: &str, tls_config: &rustls::ClientConfig) -> Result<Client> {
+    let tls = MakeRustlsConnect::new(tls_config.clone());
     let (client, connection) =
-        tokio::time::timeout(CONNECT_TIMEOUT, tokio_postgres::connect(dsn, NoTls))
+        tokio::time::timeout(CONNECT_TIMEOUT, tokio_postgres::connect(dsn, tls))
             .await
             .context("连接 PostgreSQL 超时")?
             .context("连接 PostgreSQL 失败")?;
@@ -302,8 +386,8 @@ async fn connect_raw(dsn: &str) -> Result<Client> {
     Ok(client)
 }
 
-async fn connect_and_init(dsn: &str) -> Result<Client> {
-    let client = connect_raw(dsn).await?;
+async fn connect_and_init(dsn: &str, tls_config: &rustls::ClientConfig) -> Result<Client> {
+    let client = connect_raw(dsn, tls_config).await?;
     tokio::time::timeout(QUERY_TIMEOUT, client.batch_execute(SCHEMA_SQL))
         .await
         .context("初始化 PostgreSQL 租约表超时")?
@@ -313,13 +397,14 @@ async fn connect_and_init(dsn: &str) -> Result<Client> {
 
 async fn ensure_client<'a>(
     dsn: &str,
+    tls_config: &rustls::ClientConfig,
     slot: &'a mut Option<Client>,
 ) -> Result<&'a mut Client, StoreError> {
     if slot.as_ref().is_some_and(|c| c.is_closed()) {
         *slot = None;
     }
     if slot.is_none() {
-        match connect_raw(dsn).await {
+        match connect_raw(dsn, tls_config).await {
             Ok(client) => *slot = Some(client),
             Err(error) => {
                 tracing::error!(error = %format!("{error:#}"), "重连 PostgreSQL 租约库失败");
@@ -332,14 +417,16 @@ async fn ensure_client<'a>(
 
 async fn worker_loop(
     dsn: String,
+    tls_config: rustls::ClientConfig,
     mut client: Option<Client>,
     rx: mpsc::Receiver<PgCommand>,
     write_failed: Arc<AtomicBool>,
 ) {
+    let tls = &tls_config;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             PgCommand::GetByIp { scope, ip, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_get_by_ip(c, scope, ip).await,
                     Err(e) => Err(e),
                 };
@@ -353,7 +440,7 @@ async fn worker_loop(
                 client: cid,
                 reply,
             } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_get_by_client(c, scope, &cid).await,
                     Err(e) => Err(e),
                 };
@@ -363,7 +450,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::Insert { lease, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_insert(c, &lease).await,
                     Err(e) => Err(e),
                 };
@@ -379,7 +466,7 @@ async fn worker_loop(
                 takeover_mac,
                 reply,
             } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_claim(c, &lease, now, takeover_mac).await,
                     Err(e) => Err(e),
                 };
@@ -390,7 +477,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::Remove { scope, ip, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_remove(c, scope, ip).await,
                     Err(e) => Err(e),
                 };
@@ -401,7 +488,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::All { reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_all(c).await,
                     Err(e) => Err(e),
                 };
@@ -411,7 +498,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::Reap { now, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_reap(c, now).await,
                     Err(e) => Err(e),
                 };
@@ -422,7 +509,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::ClearScope { scope, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_clear_scope(c, scope).await,
                     Err(e) => Err(e),
                 };
@@ -433,7 +520,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::Count { reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_count(c).await,
                     Err(e) => Err(e),
                 };
@@ -443,7 +530,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::UsedIn { scope, now, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_used_in(c, scope, now).await,
                     Err(e) => Err(e),
                 };
@@ -453,7 +540,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::CheckWritable { reply } => {
-                let ok = match ensure_client(&dsn, &mut client).await {
+                let ok = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_check_writable(c).await,
                     Err(_) => false,
                 };
@@ -464,7 +551,7 @@ async fn worker_loop(
                 let _ = reply.send(ok);
             }
             PgCommand::Get6ByIp { scope, ip, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_get6_by_ip(c, scope, ip).await,
                     Err(e) => Err(e),
                 };
@@ -479,7 +566,7 @@ async fn worker_loop(
                 iaid,
                 reply,
             } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_get6_by_client(c, scope, &duid, iaid).await,
                     Err(e) => Err(e),
                 };
@@ -489,7 +576,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::Claim6 { lease, now, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_claim6(c, &lease, now).await,
                     Err(e) => Err(e),
                 };
@@ -500,7 +587,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::Remove6 { scope, ip, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_remove6(c, scope, ip).await,
                     Err(e) => Err(e),
                 };
@@ -511,7 +598,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::All6 { reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_all6(c).await,
                     Err(e) => Err(e),
                 };
@@ -521,7 +608,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::Reap6 { now, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_reap6(c, now).await,
                     Err(e) => Err(e),
                 };
@@ -532,7 +619,7 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::ClearScope6 { scope, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_clear_scope6(c, scope).await,
                     Err(e) => Err(e),
                 };
@@ -543,8 +630,43 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             PgCommand::UsedIn6 { scope, now, reply } => {
-                let res = match ensure_client(&dsn, &mut client).await {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
                     Ok(c) => pg_used_in6(c, scope, now).await,
+                    Err(e) => Err(e),
+                };
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
+            }
+            PgCommand::LoadConfig { reply } => {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
+                    Ok(c) => pg_load_config(c).await,
+                    Err(e) => Err(e),
+                };
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
+            }
+            PgCommand::SaveConfig {
+                config_json,
+                updated_at,
+                reply,
+            } => {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
+                    Ok(c) => pg_save_config(c, &config_json, updated_at).await,
+                    Err(e) => Err(e),
+                };
+                write_failed.store(res.is_err(), Ordering::Relaxed);
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
+            }
+            PgCommand::ConfigVersion { reply } => {
+                let res = match ensure_client(&dsn, tls, &mut client).await {
+                    Ok(c) => pg_config_version(c).await,
                     Err(e) => Err(e),
                 };
                 if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
@@ -1314,6 +1436,62 @@ async fn pg_used_in6(client: &Client, scope: ScopeId, now: UnixTime) -> Result<u
     Ok(row.get::<_, i64>(0) as u64)
 }
 
+async fn pg_load_config(client: &Client) -> Result<Option<(u64, String)>, StoreError> {
+    let row = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.query_opt(
+            "SELECT version, config_json FROM lessor_config WHERE id = 1",
+            &[],
+        ),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    Ok(row.map(|r| (r.get::<_, i64>(0) as u64, r.get::<_, String>(1))))
+}
+
+async fn pg_save_config(
+    client: &Client,
+    config_json: &str,
+    updated_at: UnixTime,
+) -> Result<u64, StoreError> {
+    let row = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.query_one(
+            "INSERT INTO lessor_config (id, version, config_json, updated_at)
+             VALUES (1, 1, $1, $2)
+             ON CONFLICT (id) DO UPDATE SET
+                 version = lessor_config.version + 1,
+                 config_json = EXCLUDED.config_json,
+                 updated_at = EXCLUDED.updated_at
+             RETURNING version",
+            &[&config_json, &(updated_at as i64)],
+        ),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    let ver = row.get::<_, i64>(0) as u64;
+    let _ = client
+        .execute(
+            "SELECT pg_notify('lessor_config_changed', $1)",
+            &[&ver.to_string()],
+        )
+        .await;
+    Ok(ver)
+}
+
+async fn pg_config_version(client: &Client) -> Result<Option<u64>, StoreError> {
+    let row = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.query_opt("SELECT version FROM lessor_config WHERE id = 1", &[]),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    Ok(row.map(|r| r.get::<_, i64>(0) as u64))
+}
+
 impl lessor_core::dhcp6::LeaseStore6 for PostgresStore {
     fn get_by_ip(&self, scope: ScopeId, ip: Ipv6Addr) -> Option<lessor_core::dhcp6::Lease6> {
         self.send_cmd(|reply| PgCommand::Get6ByIp { scope, ip, reply })
@@ -1493,5 +1671,38 @@ mod tests {
         assert_eq!(a.reap(6000), 1);
         assert!(b.get_by_ip(scope, res_ip).is_none());
         a.clear_scope(scope);
+
+        // IPv6 租约共享 + 多实例共享配置版本号同步
+        {
+            use lessor_core::dhcp6::{Duid, Lease6, LeaseStore6};
+            let duid: Duid = "00030001010203040506".parse().unwrap();
+            let l6 = Lease6 {
+                ip: "fd00:99::10".parse().unwrap(),
+                prefix_len: 128,
+                duid,
+                iaid: 1,
+                scope_id: scope,
+                state: LeaseState::Bound,
+                expires_at: 8000,
+                hostname: Some("v6-ha".into()),
+                created_at: 1000,
+                last_seen: 1000,
+            };
+            assert!(LeaseStore6::claim(&mut a, l6.clone(), 1000));
+            assert_eq!(LeaseStore6::get_by_ip(&b, scope, l6.ip), Some(l6));
+            assert_eq!(LeaseStore6::clear_scope(&mut b, scope), 1);
+        }
+
+        let v1 = a
+            .save_shared_config(r#"{"scopes":[]}"#.into(), 100)
+            .unwrap();
+        assert_eq!(b.shared_config_version().unwrap(), Some(v1));
+        let v2 = a
+            .save_shared_config(r#"{"scopes":[],"scopes6":[]}"#.into(), 101)
+            .unwrap();
+        assert!(v2 > v1);
+        let (loaded_v, loaded_json) = b.load_shared_config().unwrap().unwrap();
+        assert_eq!(loaded_v, v2);
+        assert!(loaded_json.contains("scopes6"));
     }
 }

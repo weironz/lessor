@@ -156,8 +156,8 @@ struct Cli {
     #[arg(long, value_name = "路径", conflicts_with = "lease_pg")]
     lease_db: Option<PathBuf>,
 
-    /// 共享 PostgreSQL 租约库连接串（企业常驻多实例 HA）。与 `--lease-db` 互斥。
-    /// 例：postgres://lessor:pass@10.0.0.5:5432/lessor
+    /// 共享 PostgreSQL 租约库连接串（企业常驻多实例 HA，支持 sslmode=disable|prefer|require）。与 `--lease-db` 互斥。
+    /// 例：postgres://lessor:pass@10.0.0.5:5432/lessor?sslmode=require
     #[arg(
         long,
         value_name = "DSN",
@@ -165,6 +165,14 @@ struct Cli {
         conflicts_with = "lease_db"
     )]
     lease_pg: Option<String>,
+
+    /// PostgreSQL TLS 自定义 CA 证书（PEM 文件路径），用于企业内网自签名证书校验。
+    #[arg(long, value_name = "PEM路径", env = "LESSOR_LEASE_PG_CA")]
+    lease_pg_ca: Option<PathBuf>,
+
+    /// 将作用域与静态保留等配置也同步存到共享 PostgreSQL（多实例无状态双活热同步）。
+    #[arg(long, env = "LESSOR_PG_SHARED_CONFIG")]
+    pg_shared_config: bool,
 
     /// 注册成 Linux systemd 系统服务后退出（Windows 请用 NSSM / WinSW / 任务计划程序托管）。
     /// 其余参数会被记进服务的启动命令行。
@@ -245,6 +253,8 @@ struct Started {
     open: bool,
     lease_db: Option<PathBuf>,
     lease_pg: Option<String>,
+    lease_pg_ca: Option<PathBuf>,
+    pg_shared_config: bool,
     config_path: Option<PathBuf>,
     no_probe: bool,
     idle_exit: Option<u64>,
@@ -388,6 +398,8 @@ impl Cli {
             open: self.open,
             lease_db: self.lease_db.clone(),
             lease_pg: self.lease_pg.clone(),
+            lease_pg_ca: self.lease_pg_ca.clone(),
+            pg_shared_config: self.pg_shared_config,
             config_path: self.config.clone(),
             no_probe: self.no_probe,
             idle_exit: self.idle_exit,
@@ -500,6 +512,8 @@ async fn main() -> Result<()> {
         open,
         lease_db,
         lease_pg,
+        lease_pg_ca,
+        pg_shared_config,
         config_path,
         no_probe,
         idle_exit,
@@ -632,18 +646,53 @@ async fn main() -> Result<()> {
         state = state.with_store(state::Store::Sqlite(store));
         info!(db = %path.display(), leases = restored, "租约持久化已启用");
     } else if let Some(dsn) = &lease_pg {
-        let store = postgres::PostgresStore::connect(dsn)
+        let store = postgres::PostgresStore::connect_with_ca(dsn, lease_pg_ca.as_deref())
             .with_context(|| format!("PostgreSQL 租约库 {} 不可用", postgres::redact_dsn(dsn)))?;
         let restored = store.count();
+        if pg_shared_config {
+            let mut initial_ver = 0;
+            if let Ok(Some((ver, json))) = store.load_shared_config()
+                && let Ok(mut remote_cfg) = serde_json::from_str::<Config>(&json)
+            {
+                if !cfg.listeners.is_empty() {
+                    remote_cfg.listeners = cfg.listeners.clone();
+                }
+                if !cfg.listeners6.is_empty() {
+                    remote_cfg.listeners6 = cfg.listeners6.clone();
+                }
+                cfg = remote_cfg;
+                initial_ver = ver;
+                info!(version = ver, "已从共享 PostgreSQL 载入集群配置");
+            } else if let Ok(json) = serde_json::to_string_pretty(&cfg)
+                && let Ok(ver) = store.save_shared_config(json, state::now())
+            {
+                initial_ver = ver;
+                info!(version = ver, "已将初始配置写入共享 PostgreSQL");
+            }
+            state = state.with_pg_shared_config(store.clone(), initial_ver);
+            state.replace_shared_config_on_boot(cfg.clone()).await;
+        }
         state = state.with_store(state::Store::Postgres(store));
         info!(
             db = %postgres::redact_dsn(dsn),
             leases = restored,
+            shared_config = pg_shared_config,
             "共享 PostgreSQL HA 租约存储已启用"
         );
     }
 
     let mut tasks = tokio::task::JoinSet::new();
+
+    if pg_shared_config && lease_pg.is_some() {
+        let st = state.clone();
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            loop {
+                tick.tick().await;
+                let _ = st.poll_pg_shared_config().await;
+            }
+        });
+    }
 
     // 引导文件服务。与管理接口分开监听，出错只记日志、不拖垮 DHCP 主循环 ——
     // 现场即使忘了放引导文件，发地址这件事也该照常能用。

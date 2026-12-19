@@ -610,6 +610,10 @@ pub struct AppState {
     default_boot: Option<Arc<lessor_core::BootConfig>>,
     /// 异步非阻塞 DDNS 更新句柄（关闭或 `--observe` 时为 `None`）。
     ddns: Option<crate::ddns::DdnsHandle>,
+    /// 多实例共享 PostgreSQL 配置存储（启用 `--pg-shared-config` 时设置）。
+    pg_config_store: Option<crate::postgres::PostgresStore>,
+    /// 最近一次同步到本实例的共享配置版本号。
+    pg_config_version: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// 作用域可改的部分。`None` 表示不动这一项。
@@ -832,7 +836,77 @@ impl AppState {
             observe: false,
             default_boot: None,
             ddns: None,
+            pg_config_store: None,
+            pg_config_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// 开启多实例共享 PostgreSQL 配置同步（保存时写库，后台检测版本变化热加载）。
+    #[must_use]
+    pub fn with_pg_shared_config(
+        mut self,
+        store: crate::postgres::PostgresStore,
+        initial_version: u64,
+    ) -> Self {
+        self.pg_config_store = Some(store);
+        self.pg_config_version
+            .store(initial_version, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    pub async fn replace_shared_config_on_boot(&self, next: Config) {
+        let mut g = self.inner.write().await;
+        Self::publish_config(&mut g, next);
+    }
+
+    /// 检查共享 PostgreSQL 配置版本号是否被其他实例推进；若推进则热刷新共享字段
+    /// （保留本机 `listeners` / `listeners6` 以支持多节点不同网卡 IP 双活）。
+    pub async fn poll_pg_shared_config(&self) -> bool {
+        let Some(pg) = self.pg_config_store.clone() else {
+            return false;
+        };
+        let current_ver = self
+            .pg_config_version
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let pg_check = pg.clone();
+        let remote_ver =
+            match tokio::task::spawn_blocking(move || pg_check.shared_config_version()).await {
+                Ok(Ok(Some(v))) if v > current_ver => v,
+                _ => return false,
+            };
+        let loaded = match tokio::task::spawn_blocking(move || pg.load_shared_config()).await {
+            Ok(Ok(Some((ver, json)))) => (ver, json),
+            _ => return false,
+        };
+        let Ok(mut remote_cfg) = serde_json::from_str::<Config>(&loaded.1) else {
+            tracing::warn!(
+                version = remote_ver,
+                "共享 PostgreSQL 配置反序列化失败，忽略本次同步"
+            );
+            return false;
+        };
+        let _edit = self.config_edit_lock.lock().await;
+        let local_listeners = {
+            let g = self.inner.read().await;
+            (g.listeners.clone(), g.listeners6.clone())
+        };
+        // 多节点双活时每个节点听各自本机网卡 IP；仅保留本地非空监听器列表
+        if !local_listeners.0.is_empty() {
+            remote_cfg.listeners = local_listeners.0;
+        }
+        if !local_listeners.1.is_empty() {
+            remote_cfg.listeners6 = local_listeners.1;
+        }
+        {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, remote_cfg);
+        }
+        self.pg_config_version
+            .store(loaded.0, std::sync::atomic::Ordering::Relaxed);
+        self.emit(Event::ScopesChanged);
+        self.emit(Event::SettingsChanged);
+        tracing::info!(version = loaded.0, "已从共享 PostgreSQL 热同步配置变更");
+        true
     }
 
     #[must_use]
@@ -925,6 +999,21 @@ impl AppState {
     /// 先写临时文件再原子改名 —— 直接覆盖的话，写到一半掉电会留下
     /// 半个 JSON，下次启动直接起不来。
     async fn persist_config(&self, next: &Config) -> Result<(), ConfigChangeError> {
+        if let Some(pg) = self.pg_config_store.clone() {
+            let json =
+                serde_json::to_string_pretty(next).map_err(|_| ConfigChangeError::Persist)?;
+            let at = now();
+            match tokio::task::spawn_blocking(move || pg.save_shared_config(json, at)).await {
+                Ok(Ok(ver)) => {
+                    self.pg_config_version
+                        .store(ver, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    tracing::error!("写入共享 PostgreSQL 配置表失败");
+                    return Err(ConfigChangeError::Persist);
+                }
+            }
+        }
         let Some(path) = self.config_path.clone() else {
             return Ok(());
         };
