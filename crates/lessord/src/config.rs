@@ -413,7 +413,7 @@ pub fn parse_option(s: &str) -> Result<(u8, Vec<u8>)> {
         .parse()
         .with_context(|| format!("选项编号 {code} 不合法（0-255）"))?;
     let hex: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         bail!("选项 {code} 的十六进制值长度必须是偶数：{hex}");
     }
     let bytes = crate::capture::from_hex(&hex)

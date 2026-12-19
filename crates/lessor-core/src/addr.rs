@@ -194,14 +194,14 @@ mod hex_bytes {
         if s.is_empty() {
             return Err(serde::de::Error::custom("十六进制串不能为空"));
         }
-        if !s.is_ascii() || s.len() % 2 != 0 {
+        if !s.is_ascii() || !s.len().is_multiple_of(2) {
             return Err(serde::de::Error::custom(
                 "十六进制串必须是偶数位 ASCII 十六进制字符",
             ));
         }
         let bytes = s.as_bytes();
         let mut out = Vec::with_capacity(bytes.len() / 2);
-        for pair in bytes.chunks_exact(2) {
+        for pair in bytes.as_chunks::<2>().0 {
             let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
                 return Err(serde::de::Error::custom("包含非法十六进制字符"));
             };

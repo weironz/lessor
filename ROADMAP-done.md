@@ -367,4 +367,18 @@ kickstart / preseed 渲染。那是装机内容层，仍属 MAAS / Foreman。
 
 **未做**：界面上引导配置只能只读展示（卡片里一行摘要），编辑要走 API。
 改它要同时写四个字段，随手一个输入框改不完整，容易改出"地址拿到了机器
-不动"。
+不动"。（已于 2026-12-20 在作用域编辑表单内补齐折叠式引导参数编辑区。）
+
+## ZeroRack B200 联调增强、全仓审计与智能租期（v0.0.12–v0.0.14）—— 2026-12-10
+
+- **P0–P2 裸金属装机增强**：静态保留支持 `client-id`（Option 61）→ 硬件 MAC（`chaddr`）回退匹配与同 MAC 平滑接管并回收旧租约；补齐 `GET /api/scopes`、`GET /api/scopes/{id}`、`GET /api/scopes/{id}/reservations`、`GET/PATCH /api/scopes/{id}/boot/http-url`（含 CAS 校验）与 `/api/*` JSON 404 兜底；支持 `bootPolicy`（HTTP-only 屏蔽 PXEClient）及单机保留级 `boot` 覆盖/禁用；静态保留允许位于动态池外且动态分配自动避让；结构化 `GET /api/logs` 事务环形缓冲与前端 `vendorClass` 展示；全部 `/api/*` JSON 响应显式附带 `charset=utf-8`。
+- **全仓审计修复**：桌面端 `is_up` 改为校验 `/healthz` 避免端口 8080 误 attach 并关闭 `withGlobalTauri`；Web UI 接入 `--token` 鉴权弹窗、`quietNote`/`quietHint` 提示与加载态；引导文件服务改为流式读取 + TFTP 并发信号量限流；续租保留原 `hostname`/`vendorClass` 并下发保留项 Option 12；本地发布流水线沉淀至 `justfile` 与 `scripts/local-release.sh`。
+- **智能租期与池压回收（v0.0.14）**：默认租期统一为 24 小时（消除心智负担与 18+ GiB 大镜像 initramfs 中途过期风险）；动态 `PXEClient` 租期自动封顶 10 分钟防止多网口固件遍历长期占位；直连作用域地址池占用 ≥85% 或 `PoolExhausted` 时后台自动探测并回收已确认离线且超过 120 秒宽限期的动态租约（保护在线设备、静态保留与中继作用域）。
+
+## 现场高频 UI 便利、企业常驻 HA 与协议扩展（v1.0+ / v1.x）—— 2026-12-20
+
+- **工程卫生与现场 UI 便利**：移除未使用的 workspace `ipnet` 依赖；租约列表新增一键「固定 IP」按钮，直接将当前租约转为静态保留；作用域编辑区新增折叠式「网络引导参数（HTTP Boot / iPXE / PXE）」编辑器与一键清空。
+- **共享 PostgreSQL HA 租约存储（`--lease-pg` / `LESSOR_LEASE_PG`）**：无状态多实例共享 PostgreSQL 租约库，存储阶梯完整闭合（memory → sqlite → postgres）；`try_claim` / `try_claim_for_reservation` 通过单条条件 `INSERT ... ON CONFLICT ... DO UPDATE ... WHERE ...` 事务下推到数据库行锁仲裁，数据库故障时 fail-stop（`DropReason::StorageUnavailable` + `/readyz` 返回 503）。已在真实 `postgres:16-alpine` 容器上实测通过双实例并发抢租互斥与同 MAC 静态保留接管。
+- **RBAC 权限分级与操作审计日志**：在向后兼容 `--token`（`admin`）的基础上新增 `--operator-token`（`operator`：保留/租约/探测/发现/`httpUrl` CAS 切换）与 `--readonly-token`（`viewer`：配置后同时保护只读 `/api/*` 与 `/api/events`），越权返回 403、未鉴权返回 401；全部管理写操作（含 401/403 拒绝）记入内存环形缓冲与可选 `--audit-log <JSONL路径>`，暴露 `GET /api/audit` 及前端「操作审计日志」视图。
+- **DHCPv6（RFC 8415 + RFC 5970）**：`lessor-core::dhcp6` 纯函数决策引擎支持有状态 IA_NA（四步握手 + Rapid Commit Option 14 + Renew/Rebind/Confirm/Release/Decline）、无状态 `InformationRequest`（DNS Option 23 + UEFI HTTPv6 Boot Option 59）与按 DUID 静态保留/单机引导覆写；`lessord` 新增 UDP 547/546 监听（`--dhcp6-port` / `--client6-port`）与 `/api/v6/scopes`、`/api/v6/leases` 接口。
+- **DDNS 异步非阻塞联动**：支持 RFC 2136 UDP 动态更新（IPv4 `A`/`PTR` + IPv6 `AAAA`/`PTR`，含可选 RFC 2845/4635 HMAC-SHA256 TSIG 签名）与 HTTP Webhook，经有界异步队列发送，永不阻塞 DHCP 握手路径，`--observe` 模式自动静默，暴露 `lessor_ddns_updates_total` / `lessor_ddns_errors_total` 指标。

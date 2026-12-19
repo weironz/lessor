@@ -559,7 +559,7 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 /// 标准 Base64 解码器（RFC 4648，供 TSIG secret 解码使用）。
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if cleaned.is_empty() || cleaned.len() % 4 != 0 {
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u8> {
@@ -573,7 +573,7 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
-    for (idx, chunk) in cleaned.chunks_exact(4).enumerate() {
+    for (idx, chunk) in cleaned.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == cleaned.len();
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;

@@ -54,11 +54,11 @@ impl FromStr for Duid {
             .chars()
             .filter(|c| !matches!(c, ':' | '-' | ' ' | '\t'))
             .collect();
-        if hex.is_empty() || hex.len() % 2 != 0 || !hex.is_ascii() {
+        if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.is_ascii() {
             return Err(format!("非法 DUID 十六进制：{s}"));
         }
         let mut out = Vec::with_capacity(hex.len() / 2);
-        for pair in hex.as_bytes().chunks_exact(2) {
+        for pair in hex.as_bytes().as_chunks::<2>().0 {
             let chunk = std::str::from_utf8(pair).map_err(|_| format!("非法 DUID：{s}"))?;
             let b = u8::from_str_radix(chunk, 16).map_err(|_| format!("非法 DUID：{s}"))?;
             out.push(b);
