@@ -39,6 +39,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/leases/{scope_id}/{ip}", delete(revoke_lease))
         .route("/api/interfaces", get(get_interfaces))
         .route("/api/settings", patch(patch_settings))
+        .route("/api/ddns/test", post(post_ddns_test))
+        .route("/api/webhooks/test", post(post_webhook_test))
+        .route("/api/config/export", get(get_config_export))
+        .route("/api/config/import", post(post_config_import))
         .route("/api/discover", post(post_discover))
         .route("/api/v1/devices", get(get_devices))
         .route("/api/v1/lease-candidates", get(get_relay_lease_candidates))
@@ -52,6 +56,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/scopes/{id}/reservations",
             get(get_reservations).post(post_reservation),
+        )
+        .route(
+            "/api/scopes/{id}/reservations.csv",
+            get(get_reservations_csv),
+        )
+        .route(
+            "/api/scopes/{id}/reservations/import",
+            post(post_reservations_import),
         )
         .route(
             "/api/scopes/{id}/reservations/{client}",
@@ -717,6 +729,9 @@ struct StateResponse {
     scopes: Vec<ScopeStatus>,
     listeners: Vec<Listener>,
     discovery: DiscoverySettings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ddns: Option<crate::ddns::DdnsConfig>,
+    webhooks: Vec<crate::webhook::WebhookConfig>,
     /// 写操作是否需要令牌。界面据此决定要不要提示输入。
     auth_required: bool,
     /// 只读接口是否也需要令牌（配置了 `--readonly-token` 时为 true）。
@@ -750,6 +765,13 @@ async fn get_state(
         scopes: st.scope_status().await,
         listeners: st.listeners().await,
         discovery: st.discovery_settings().await,
+        ddns: st.ddns_config().await.map(|d| d.redacted()),
+        webhooks: st
+            .webhooks_config()
+            .await
+            .into_iter()
+            .map(|w| w.redacted())
+            .collect(),
         auth_required: st.auth_enabled(),
         read_auth_required: st.read_auth_required(),
         role: st.effective_role(presented),
@@ -999,6 +1021,9 @@ async fn get_relay_lease_candidates(
 struct SettingsPatchRequest {
     discovery_mode: Option<DiscoveryMode>,
     discovery_interval_secs: Option<u64>,
+    #[serde(default, deserialize_with = "double_option")]
+    ddns: Option<Option<crate::ddns::DdnsConfig>>,
+    webhooks: Option<Vec<crate::webhook::WebhookConfig>>,
 }
 
 async fn patch_settings(
@@ -1006,11 +1031,242 @@ async fn patch_settings(
     Json(patch): Json<SettingsPatchRequest>,
 ) -> Response {
     match state
-        .set_discovery_settings(patch.discovery_mode, patch.discovery_interval_secs)
+        .update_global_settings(
+            patch.discovery_mode,
+            patch.discovery_interval_secs,
+            patch.ddns,
+            patch.webhooks,
+        )
         .await
     {
-        Ok(settings) => Json(serde_json::json!({ "discovery": settings })).into_response(),
+        Ok((discovery, ddns, webhooks)) => Json(serde_json::json!({
+            "discovery": discovery,
+            "ddns": ddns.map(|d| d.redacted()),
+            "webhooks": webhooks.into_iter().map(|w| w.redacted()).collect::<Vec<_>>(),
+        }))
+        .into_response(),
         Err(error) => config_change_error(error),
+    }
+}
+
+async fn post_ddns_test(
+    State(state): State<AppState>,
+    body: Option<Json<crate::ddns::DdnsConfig>>,
+) -> Response {
+    let mut cfg = match body {
+        Some(Json(c)) => c,
+        None => match state.ddns_config().await {
+            Some(c) => c,
+            None => return bad_request("尚未配置 DDNS"),
+        },
+    };
+    if cfg.tsig_secret.as_deref() == Some("***") {
+        cfg.tsig_secret = state.ddns_config().await.and_then(|old| old.tsig_secret);
+    }
+    if cfg.webhook_token.as_deref() == Some("***") {
+        cfg.webhook_token = state.ddns_config().await.and_then(|old| old.webhook_token);
+    }
+    match crate::ddns::test_config(&cfg).await {
+        Ok(detail) => Json(serde_json::json!({ "ok": true, "detail": detail })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ApiError {
+                error: format!("{err:#}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_webhook_test(
+    State(state): State<AppState>,
+    Json(mut cfg): Json<crate::webhook::WebhookConfig>,
+) -> Response {
+    cfg.enabled = true;
+    if cfg.secret.as_deref() == Some("***") {
+        cfg.secret = state
+            .webhooks_config()
+            .await
+            .into_iter()
+            .find(|old| old.url == cfg.url)
+            .and_then(|old| old.secret);
+    }
+    match crate::webhook::send_test(&cfg).await {
+        Ok(status) => Json(serde_json::json!({ "ok": true, "status": status })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ApiError {
+                error: format!("{err:#}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_config_export(State(state): State<AppState>) -> Response {
+    let cfg = state.export_config().await;
+    match serde_json::to_string_pretty(&cfg) {
+        Ok(body) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"lessor-config.json\"",
+                ),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: format!("导出配置失败：{err}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_config_import(
+    State(state): State<AppState>,
+    Json(cfg): Json<crate::config::Config>,
+) -> Response {
+    match state.import_config(cfg).await {
+        Ok((scopes, scopes6, listeners)) => Json(serde_json::json!({
+            "scopes": scopes,
+            "scopes6": scopes6,
+            "listeners": listeners,
+        }))
+        .into_response(),
+        Err(err) => config_change_error(err),
+    }
+}
+
+async fn get_reservations_csv(State(state): State<AppState>, Path(id): Path<u32>) -> Response {
+    let scope_id = ScopeId(id);
+    let Some(list) = state.scope_reservations(scope_id).await else {
+        return not_found(&format!("没有 {scope_id} 这个作用域"));
+    };
+    let mut csv = String::from("client,ip,hostname,httpUrl,bootDisabled\n");
+    for r in list {
+        let host = r.hostname.as_deref().unwrap_or("");
+        let http_url = r
+            .boot
+            .as_ref()
+            .and_then(|b| b.http_url.as_deref())
+            .unwrap_or("");
+        let disabled = r.boot.as_ref().is_some_and(|b| b.disabled);
+        csv.push_str(&format!(
+            "{},{},{},{},{}\n",
+            r.client,
+            r.ip,
+            host,
+            http_url,
+            if disabled { "true" } else { "false" }
+        ));
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"reservations.csv\"",
+            ),
+        ],
+        csv,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportReservationsReq {
+    csv: String,
+    #[serde(default)]
+    replace: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn post_reservations_import(
+    State(state): State<AppState>,
+    Path(id): Path<u32>,
+    Json(req): Json<ImportReservationsReq>,
+) -> Response {
+    let mut parsed = Vec::new();
+    let mut errs = Vec::new();
+    for (idx, raw_line) in req.csv.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // 跳过表头行（如 client,ip,hostname... 或 mac,ip,...）
+        let lower = line.to_ascii_lowercase();
+        if parsed.is_empty() && (lower.starts_with("client,") || lower.starts_with("mac,")) {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cols.len() < 2 {
+            errs.push(format!("第 {line_no} 行至少需要 client,ip 两列"));
+            continue;
+        }
+        let Some(client) = parse_client(cols[0]) else {
+            errs.push(format!("第 {line_no} 行客户端标识不合法：{}", cols[0]));
+            continue;
+        };
+        let Ok(ip) = cols[1].parse::<Ipv4Addr>() else {
+            errs.push(format!("第 {line_no} 行 IP 不合法：{}", cols[1]));
+            continue;
+        };
+        let hostname = cols
+            .get(2)
+            .copied()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let http_url = cols
+            .get(3)
+            .copied()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let disabled = cols
+            .get(4)
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let boot = if disabled || http_url.is_some() {
+            Some(lessor_core::ReservationBoot {
+                disabled,
+                http_url,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        parsed.push(lessor_core::Reservation {
+            client,
+            ip,
+            hostname,
+            boot,
+        });
+    }
+    if !errs.is_empty() {
+        return bad_request(&errs.join("；"));
+    }
+    if parsed.is_empty() {
+        return bad_request("CSV 中没有可导入的保留条目");
+    }
+    match state
+        .import_reservations_bulk(ScopeId(id), parsed, req.replace, req.dry_run)
+        .await
+    {
+        Ok(imported) => Json(serde_json::json!({
+            "imported": imported,
+            "replaced": req.replace,
+            "dryRun": req.dry_run,
+        }))
+        .into_response(),
+        Err(err) => config_change_error(err),
     }
 }
 
@@ -1647,6 +1903,8 @@ mod tests {
                 Json(SettingsPatchRequest {
                     discovery_mode: Some(DiscoveryMode::Disabled),
                     discovery_interval_secs: None,
+                    ddns: None,
+                    webhooks: None,
                 }),
             )
             .await,
@@ -1680,6 +1938,8 @@ mod tests {
                 Json(SettingsPatchRequest {
                     discovery_mode: Some(DiscoveryMode::Disabled),
                     discovery_interval_secs: None,
+                    ddns: None,
+                    webhooks: None,
                 })
             ),
         );
@@ -2532,6 +2792,85 @@ mod tests {
 
         let (code, _, _) = http_call(addr, "DELETE", "/api/v6/scopes/1", None).await;
         assert_eq!(code, 200);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn csv_bulk_reservations_config_export_import_and_settings_redaction() {
+        let mut scope = lessor_core::Scope::new(1, "rack", Ipv4Addr::new(10, 50, 0, 0), 24);
+        scope.pools = vec![
+            lessor_core::Range::new(Ipv4Addr::new(10, 50, 0, 100), Ipv4Addr::new(10, 50, 0, 200))
+                .unwrap(),
+        ];
+        let state = AppState::new(crate::config::Config {
+            listeners: vec![Listener {
+                server_ip: Ipv4Addr::new(10, 50, 0, 1),
+                iface: None,
+            }],
+            scopes: vec![scope],
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        // 1. CSV 批量导入静态保留（dryRun + 真实写入 + CSV 导出）
+        let csv_payload = serde_json::json!({
+            "csv": "client,ip,hostname,httpUrl,bootDisabled\n00:11:22:33:44:01,10.50.0.11,b200-01,http://10.50.0.1:8081/boot.efi,false\n00:11:22:33:44:02,10.50.0.12,b200-02,,true\n",
+            "replace": false,
+            "dryRun": false
+        })
+        .to_string();
+        let (code, _, body) = http_call(
+            addr,
+            "POST",
+            "/api/scopes/1/reservations/import",
+            Some(&csv_payload),
+        )
+        .await;
+        assert_eq!(code, 200, "body={body}");
+        assert!(body.contains(r#""imported":2"#));
+
+        let (code, _, csv_out) =
+            http_call(addr, "GET", "/api/scopes/1/reservations.csv", None).await;
+        assert_eq!(code, 200);
+        assert!(csv_out.contains("00:11:22:33:44:01,10.50.0.11,b200-01"));
+        assert!(csv_out.contains("00:11:22:33:44:02,10.50.0.12,b200-02,,true"));
+
+        // 2. PATCH /api/settings 保存 DDNS 与 Webhook，且 /api/state 对密钥脱敏
+        let settings_payload = serde_json::json!({
+            "ddns": {
+                "enabled": true,
+                "webhookUrl": "http://127.0.0.1:9999/ddns",
+                "webhookToken": "super-secret-token",
+                "ttl": 300
+            },
+            "webhooks": [{
+                "enabled": true,
+                "url": "http://127.0.0.1:9999/hook",
+                "secret": "wh-secret",
+                "events": ["lease.bound"]
+            }]
+        })
+        .to_string();
+        let (code, _, body) =
+            http_call(addr, "PATCH", "/api/settings", Some(&settings_payload)).await;
+        assert_eq!(code, 200, "body={body}");
+        assert!(!body.contains("super-secret-token"));
+        assert!(!body.contains("wh-secret"));
+        assert!(body.contains("***"));
+
+        // 3. 配置导出 + 回导校验
+        let (code, _, exported) = http_call(addr, "GET", "/api/config/export", None).await;
+        assert_eq!(code, 200);
+        assert!(exported.contains("10.50.0.11"));
+        let (code, _, imp_body) =
+            http_call(addr, "POST", "/api/config/import", Some(&exported)).await;
+        assert_eq!(code, 200, "imp_body={imp_body}");
+        assert!(imp_body.contains(r#""scopes":1"#));
 
         server.abort();
     }

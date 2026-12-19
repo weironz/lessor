@@ -163,6 +163,8 @@ pub struct Config {
     pub listeners6: Vec<Listener6>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ddns: Option<crate::ddns::DdnsConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webhooks: Vec<crate::webhook::WebhookConfig>,
 }
 
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -308,6 +310,9 @@ impl Config {
 
         if let Some(ddns) = &self.ddns {
             problems.extend(ddns.validate());
+        }
+        for wh in &self.webhooks {
+            problems.extend(wh.validate());
         }
 
         if !problems.is_empty() {

@@ -154,8 +154,9 @@ pub fn required_role(method: &Method, path: &str) -> Role {
         // 设备发现触发
         ["api", "discover"] if *method == Method::POST => Role::Operator,
         ["api", "v1", "scopes", _, "discover"] if *method == Method::POST => Role::Operator,
-        // 静态保留 CRUD 与装机 HTTP Boot URL CAS 切换
+        // 静态保留 CRUD / 批量导入 与装机 HTTP Boot URL CAS 切换
         ["api", "scopes", _, "reservations"] if *method == Method::POST => Role::Operator,
+        ["api", "scopes", _, "reservations", "import"] if *method == Method::POST => Role::Operator,
         ["api", "scopes", _, "reservations", _]
             if matches!(*method, Method::PATCH | Method::DELETE) =>
         {

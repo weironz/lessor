@@ -421,6 +421,7 @@ struct Inner {
     listeners6: Vec<crate::config::Listener6>,
     store6: Store6,
     ddns_cfg: Option<crate::ddns::DdnsConfig>,
+    webhooks_cfg: Vec<crate::webhook::WebhookConfig>,
 }
 
 impl Inner {
@@ -432,6 +433,7 @@ impl Inner {
             scopes6: self.server6.scopes.clone(),
             listeners6: self.listeners6.clone(),
             ddns: self.ddns_cfg.clone(),
+            webhooks: self.webhooks_cfg.clone(),
         }
     }
 }
@@ -516,6 +518,8 @@ pub struct Counters {
     pub drops: std::sync::atomic::AtomicU64,
     pub ddns_updates: std::sync::atomic::AtomicU64,
     pub ddns_errors: std::sync::atomic::AtomicU64,
+    pub webhook_deliveries: std::sync::atomic::AtomicU64,
+    pub webhook_errors: std::sync::atomic::AtomicU64,
     /// 最后一次收到报文的时刻（Unix 秒）。0 表示一个都没收到过。
     ///
     /// "监听中但一个请求都没有"是现场最常见的故障形态，而它和"网段上
@@ -610,6 +614,8 @@ pub struct AppState {
     default_boot: Option<Arc<lessor_core::BootConfig>>,
     /// 异步非阻塞 DDNS 更新句柄（关闭或 `--observe` 时为 `None`）。
     ddns: Option<crate::ddns::DdnsHandle>,
+    /// 异步非阻塞事件 Webhook 分发句柄（`--observe` 时为 `None`）。
+    webhook: Option<crate::webhook::WebhookHandle>,
     /// 多实例共享 PostgreSQL 配置存储（启用 `--pg-shared-config` 时设置）。
     pg_config_store: Option<crate::postgres::PostgresStore>,
     /// 最近一次同步到本实例的共享配置版本号。
@@ -813,6 +819,7 @@ impl AppState {
                 listeners6: cfg.listeners6,
                 store6: Store6::Memory(lessor_core::dhcp6::MemoryStore6::new()),
                 ddns_cfg: cfg.ddns,
+                webhooks_cfg: cfg.webhooks,
             })),
             events,
             started_at: now(),
@@ -836,9 +843,16 @@ impl AppState {
             observe: false,
             default_boot: None,
             ddns: None,
+            webhook: None,
             pg_config_store: None,
             pg_config_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    #[must_use]
+    pub fn with_webhook(mut self, webhook: Option<crate::webhook::WebhookHandle>) -> Self {
+        self.webhook = webhook;
+        self
     }
 
     /// 开启多实例共享 PostgreSQL 配置同步（保存时写库，后台检测版本变化热加载）。
@@ -1040,6 +1054,7 @@ impl AppState {
         current.server6.scopes = next.scopes6;
         current.listeners6 = next.listeners6;
         current.ddns_cfg = next.ddns;
+        current.webhooks_cfg = next.webhooks;
     }
 
     /// 原子写入设备发现状态。发现失败不影响 DHCP；下次扫描会再写一次。
@@ -1233,19 +1248,29 @@ impl AppState {
             _ => None,
         };
         if let Some((scope_id, ip)) = ack_target {
+            let lease_snap = self.inner.read().await.store.get_by_ip(scope_id, ip);
             if !self.observe
                 && let Some(ddns) = &self.ddns
+                && let Some(host) = lease_snap.as_ref().and_then(|l| l.hostname.clone())
             {
-                let lease_host = self
-                    .inner
-                    .read()
-                    .await
-                    .store
-                    .get_by_ip(scope_id, ip)
-                    .and_then(|l| l.hostname);
-                if let Some(host) = lease_host {
-                    ddns.enqueue_upsert(scope_id, host, std::net::IpAddr::V4(ip));
-                }
+                ddns.enqueue_upsert(scope_id, host, std::net::IpAddr::V4(ip));
+            }
+            if !self.observe
+                && let Some(wh) = &self.webhook
+            {
+                wh.emit(crate::webhook::WebhookEvent {
+                    event: "lease.bound".into(),
+                    at,
+                    scope_id: Some(scope_id),
+                    ip: Some(ip.to_string()),
+                    client: lease_snap
+                        .as_ref()
+                        .map(|l| l.client.to_string())
+                        .or_else(|| Some(ev.client.clone())),
+                    hostname: lease_snap.as_ref().and_then(|l| l.hostname.clone()),
+                    vendor_class: ev.vendor_class.clone(),
+                    detail: ev.detail.clone(),
+                });
             }
             let mut probes = self.lease_probes.write().await;
             let prev = probes.get(&(scope_id, ip)).cloned();
@@ -1277,11 +1302,46 @@ impl AppState {
             };
             ddns.enqueue_delete(scope_id, host, std::net::IpAddr::V4(req.ciaddr()));
         }
-        if matches!(outcome, Outcome::Drop(DropReason::PoolExhausted))
-            && let Some(scope_id) = matched_scope_id
-            && self.auto_probe
+        if matches!(outcome, Outcome::Handled(_))
+            && req.opts().msg_type() == Some(dhcproto::v4::MessageType::Decline)
+            && !self.observe
+            && let Some(wh) = &self.webhook
         {
-            self.schedule_pool_reclaim(scope_id);
+            let declined_ip = match req.opts().get(dhcproto::v4::OptionCode::RequestedIpAddress) {
+                Some(dhcproto::v4::DhcpOption::RequestedIpAddress(ip)) => Some(ip.to_string()),
+                _ => None,
+            };
+            wh.emit(crate::webhook::WebhookEvent {
+                event: "ip.declined".into(),
+                at,
+                scope_id: matched_scope_id,
+                ip: declined_ip,
+                client: Some(ev.client.clone()),
+                hostname: None,
+                vendor_class: ev.vendor_class.clone(),
+                detail: Some("客户端上报地址冲突（DECLINE）".into()),
+            });
+        }
+        if matches!(outcome, Outcome::Drop(DropReason::PoolExhausted)) {
+            if !self.observe
+                && let Some(wh) = &self.webhook
+            {
+                wh.emit(crate::webhook::WebhookEvent {
+                    event: "pool.exhausted".into(),
+                    at,
+                    scope_id: matched_scope_id,
+                    ip: None,
+                    client: Some(ev.client.clone()),
+                    hostname: None,
+                    vendor_class: ev.vendor_class.clone(),
+                    detail: ev.detail.clone(),
+                });
+            }
+            if let Some(scope_id) = matched_scope_id
+                && self.auto_probe
+            {
+                self.schedule_pool_reclaim(scope_id);
+            }
         }
 
         let changed = !matches!(outcome, Outcome::Drop(_));
@@ -1734,8 +1794,194 @@ impl AppState {
         self.inner.read().await.discovery_settings.clone()
     }
 
+    pub async fn ddns_config(&self) -> Option<crate::ddns::DdnsConfig> {
+        self.inner.read().await.ddns_cfg.clone()
+    }
+
+    pub async fn webhooks_config(&self) -> Vec<crate::webhook::WebhookConfig> {
+        self.inner.read().await.webhooks_cfg.clone()
+    }
+
+    /// 导出完整配置快照（用于备份/迁移）。
+    pub async fn export_config(&self) -> Config {
+        self.inner.read().await.config()
+    }
+
+    /// 校验并原子导入整份配置快照。
+    pub async fn import_config(
+        &self,
+        next: Config,
+    ) -> Result<(usize, usize, usize), ConfigChangeError> {
+        if let Err(err) = next.check() {
+            return Err(ConfigChangeError::Invalid(vec![err.to_string()]));
+        }
+        let _edit = self.config_edit_lock.lock().await;
+        let summary = (next.scopes.len(), next.scopes6.len(), next.listeners.len());
+        let ddns_next = next.ddns.clone();
+        let wh_next = next.webhooks.clone();
+        let new_listeners = next.listeners.clone();
+        self.persist_config(&next).await?;
+        let old_ips: std::collections::HashSet<Ipv4Addr> = {
+            let mut g = self.inner.write().await;
+            let prev: std::collections::HashSet<Ipv4Addr> =
+                g.listeners.iter().map(|l| l.server_ip).collect();
+            Self::publish_config(&mut g, next);
+            prev
+        };
+        if let Some(ddns) = &self.ddns {
+            ddns.update_config(ddns_next).await;
+        }
+        if let Some(wh) = &self.webhook {
+            wh.update_configs(wh_next).await;
+        }
+        if let Some(tx) = &self.new_listener {
+            for l in new_listeners {
+                if !old_ips.contains(&l.server_ip) {
+                    let _ = tx.send(l);
+                }
+            }
+        }
+        self.emit(Event::ScopesChanged);
+        self.emit(Event::SettingsChanged);
+        Ok(summary)
+    }
+
+    /// 更新发现 / DDNS / Webhook 等全局设置，立即生效且原子落盘。
+    pub async fn update_global_settings(
+        &self,
+        mode: Option<DiscoveryMode>,
+        interval_secs: Option<u64>,
+        ddns: Option<Option<crate::ddns::DdnsConfig>>,
+        webhooks: Option<Vec<crate::webhook::WebhookConfig>>,
+    ) -> Result<
+        (
+            DiscoverySettings,
+            Option<crate::ddns::DdnsConfig>,
+            Vec<crate::webhook::WebhookConfig>,
+        ),
+        ConfigChangeError,
+    > {
+        let _edit = self.config_edit_lock.lock().await;
+        let mut next = self.inner.read().await.config();
+        next.discovery.mode = mode.unwrap_or(next.discovery.mode);
+        next.discovery.interval_secs = interval_secs.unwrap_or(next.discovery.interval_secs);
+        if next.discovery.mode == DiscoveryMode::Periodic
+            && !(5 * 60..=24 * 60 * 60).contains(&next.discovery.interval_secs)
+        {
+            return Err(ConfigChangeError::Invalid(vec![
+                "周期扫描间隔必须在 5 分钟到 24 小时之间".into(),
+            ]));
+        }
+
+        if let Some(new_ddns) = ddns {
+            let merged = new_ddns.map(|mut d| {
+                if d.tsig_secret.as_deref() == Some("***") {
+                    d.tsig_secret = next.ddns.as_ref().and_then(|old| old.tsig_secret.clone());
+                }
+                if d.webhook_token.as_deref() == Some("***") {
+                    d.webhook_token = next.ddns.as_ref().and_then(|old| old.webhook_token.clone());
+                }
+                d
+            });
+            if let Some(d) = &merged {
+                let errs = d.validate();
+                if !errs.is_empty() {
+                    return Err(ConfigChangeError::Invalid(errs));
+                }
+            }
+            next.ddns = merged;
+        }
+
+        if let Some(new_wh) = webhooks {
+            let merged: Vec<crate::webhook::WebhookConfig> = new_wh
+                .into_iter()
+                .map(|mut w| {
+                    if w.secret.as_deref() == Some("***") {
+                        w.secret = next
+                            .webhooks
+                            .iter()
+                            .find(|old| old.url == w.url)
+                            .and_then(|old| old.secret.clone());
+                    }
+                    w
+                })
+                .collect();
+            let mut errs = Vec::new();
+            for w in &merged {
+                errs.extend(w.validate());
+            }
+            if !errs.is_empty() {
+                return Err(ConfigChangeError::Invalid(errs));
+            }
+            next.webhooks = merged;
+        }
+
+        let disc_out = next.discovery.clone();
+        let ddns_out = next.ddns.clone();
+        let wh_out = next.webhooks.clone();
+        self.persist_config(&next).await?;
+        {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, next);
+        }
+        if let Some(ddns_handle) = &self.ddns {
+            ddns_handle.update_config(ddns_out.clone()).await;
+        }
+        if let Some(wh_handle) = &self.webhook {
+            wh_handle.update_configs(wh_out.clone()).await;
+        }
+        self.emit(Event::SettingsChanged);
+        Ok((disc_out, ddns_out, wh_out))
+    }
+
+    /// 批量导入静态保留（先整批校验，全部合法再原子落盘；支持 `dry_run` 与 `replace`）。
+    pub async fn import_reservations_bulk(
+        &self,
+        id: ScopeId,
+        items: Vec<lessor_core::Reservation>,
+        replace: bool,
+        dry_run: bool,
+    ) -> Result<usize, ConfigChangeError> {
+        let _edit = self.config_edit_lock.lock().await;
+        let mut next = {
+            let g = self.inner.read().await;
+            for item in &items {
+                Self::ensure_reservation_ip_usable(&g, id, &item.client, item.ip)?;
+            }
+            g.config()
+        };
+        let Some(scope) = next.scopes.iter_mut().find(|s| s.id == id) else {
+            return Err(ConfigChangeError::NotFound(format!("没有 {id} 这个作用域")));
+        };
+        if replace {
+            scope.reservations.clear();
+        }
+        for mut r in items.clone() {
+            r.boot = r.boot.filter(|b| !b.is_empty());
+            scope.reservations.retain(|x| x.client != r.client);
+            scope.reservations.push(r);
+        }
+        let mut problems: Vec<String> = scope.validate().iter().map(ToString::to_string).collect();
+        problems.extend(scope.boot_problems());
+        if !problems.is_empty() {
+            return Err(ConfigChangeError::Invalid(problems));
+        }
+        let count = items.len();
+        if dry_run {
+            return Ok(count);
+        }
+        self.persist_config(&next).await?;
+        {
+            let mut g = self.inner.write().await;
+            Self::publish_config(&mut g, next);
+        }
+        self.emit(Event::ScopesChanged);
+        Ok(count)
+    }
+
     /// 更新发现策略。周期模式下至少五分钟，避免把一次 BMC 定位误配成
     /// 不停扫网段；手动模式的间隔仅保留为下次切到周期模式时使用。
+    #[cfg(test)]
     pub async fn set_discovery_settings(
         &self,
         mode: Option<DiscoveryMode>,
@@ -1952,6 +2198,16 @@ impl AppState {
                 "lessor_ddns_errors_total",
                 "DDNS 更新失败或队列丢弃数",
                 Counters::get(&c.ddns_errors),
+            ),
+            (
+                "lessor_webhook_deliveries_total",
+                "成功送达的事件 Webhook 数",
+                Counters::get(&c.webhook_deliveries),
+            ),
+            (
+                "lessor_webhook_errors_total",
+                "事件 Webhook 投递失败或队列丢弃数",
+                Counters::get(&c.webhook_errors),
             ),
         ];
         for (name, help, v) in counters {

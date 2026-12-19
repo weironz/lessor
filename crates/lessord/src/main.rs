@@ -20,6 +20,7 @@ mod service;
 mod sqlite;
 mod state;
 mod ui;
+mod webhook;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -633,10 +634,18 @@ async fn main() -> Result<()> {
         .with_auto_probe(!no_probe && !observe);
     if observe {
         warn!("只看不答模式：会收包、会记录、界面上能看到本来会怎么答，但不会往网络上发任何东西");
-    } else if let Some(ddns_cfg) = cfg.ddns.clone().filter(|d| d.enabled) {
-        let handle = ddns::DdnsHandle::spawn(ddns_cfg, state.counters.clone());
-        state = state.with_ddns(Some(handle));
-        info!("DDNS 异步联动已启用");
+    } else {
+        let ddns_handle = ddns::DdnsHandle::spawn(cfg.ddns.clone(), state.counters.clone());
+        let wh_handle = webhook::WebhookHandle::spawn(cfg.webhooks.clone(), state.counters.clone());
+        if cfg.ddns.as_ref().is_some_and(|d| d.enabled) {
+            info!("DDNS 异步联动已启用");
+        }
+        if cfg.webhooks.iter().any(|w| w.enabled) {
+            info!("事件 Webhook 异步推送已启用");
+        }
+        state = state
+            .with_ddns(Some(ddns_handle))
+            .with_webhook(Some(wh_handle));
     }
 
     if let Some(path) = &lease_db {

@@ -17,7 +17,7 @@ use lessor_core::ScopeId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, warn};
 
 use crate::state::Counters;
@@ -92,6 +92,71 @@ impl DdnsConfig {
         }
         errs
     }
+
+    /// 返回脱敏副本（供 `/api/state` 展示给前端，不泄露 TSIG/Webhook 凭据）。
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        if copy.tsig_secret.as_deref().is_some_and(|s| !s.is_empty()) {
+            copy.tsig_secret = Some("***".into());
+        }
+        if copy.webhook_token.as_deref().is_some_and(|s| !s.is_empty()) {
+            copy.webhook_token = Some("***".into());
+        }
+        copy
+    }
+}
+
+/// 测试 DDNS 配置可用性（向配置的 Webhook 发测试事件，或校验 RFC 2136 构造与连通性）。
+pub async fn test_config(cfg: &DdnsConfig) -> Result<String> {
+    let errs = cfg.validate();
+    if !errs.is_empty() {
+        bail!("{}", errs.join("；"));
+    }
+    if !cfg.enabled {
+        bail!("DDNS 当前未启用");
+    }
+    let mut parts = Vec::new();
+    if let (Some(server), Some(zone)) = (cfg.server, cfg.zone.as_deref()) {
+        let tsig_secret = cfg.tsig_secret.as_deref().and_then(decode_base64);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let tsig = match (cfg.tsig_key_name.as_deref(), tsig_secret.as_deref()) {
+            (Some(name), Some(secret)) => Some((name, secret, now_secs)),
+            _ => None,
+        };
+        // 发送空 UPDATE 报文（UPCOUNT=0）安全探测服务器与 TSIG 鉴权，不修改任何记录
+        let pkt = build_update_packet(0x7e57, zone, &[], tsig)?;
+        send_dns_update(server, 0x7e57, &pkt).await?;
+        parts.push(format!("RFC 2136 ({server}) 连通"));
+    }
+    if let Some(url) = cfg.webhook_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        let client = reqwest::Client::builder()
+            .timeout(DDNS_TIMEOUT)
+            .build()
+            .context("初始化 HTTP 客户端失败")?;
+        let mut req = client.post(url).json(&WebhookPayload {
+            action: "test",
+            scope_id: ScopeId(0),
+            hostname: Some("lessor-test"),
+            fqdn: cfg
+                .zone
+                .as_deref()
+                .and_then(|z| build_fqdn("lessor-test", z)),
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ttl: cfg.ttl,
+        });
+        if let Some(tok) = cfg.webhook_token.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.context("调用 DDNS Webhook 失败")?;
+        if !resp.status().is_success() {
+            bail!("DDNS Webhook 返回状态码 {}", resp.status());
+        }
+        parts.push(format!("Webhook ({}) 连通", resp.status().as_u16()));
+    }
+    Ok(parts.join("；"))
 }
 
 #[derive(Clone, Debug)]
@@ -108,26 +173,39 @@ enum DdnsEvent {
     },
 }
 
-/// 非阻塞 DDNS 句柄，挂在 `AppState` 上。
+/// 非阻塞 DDNS 句柄，挂在 `AppState` 上，支持运行时热更新配置。
 #[derive(Clone)]
 pub struct DdnsHandle {
     tx: mpsc::Sender<DdnsEvent>,
+    cfg: Arc<RwLock<Option<DdnsConfig>>>,
     counters: Arc<Counters>,
 }
 
 impl DdnsHandle {
     /// 启动后台 DDNS 工作协程并返回非阻塞句柄。
-    pub fn spawn(cfg: DdnsConfig, counters: Arc<Counters>) -> Self {
+    pub fn spawn(initial: Option<DdnsConfig>, counters: Arc<Counters>) -> Self {
         let (tx, rx) = mpsc::channel(DDNS_QUEUE_CAPACITY);
+        let cfg = Arc::new(RwLock::new(initial));
+        let worker_cfg = cfg.clone();
         let worker_counters = counters.clone();
         tokio::spawn(async move {
-            worker_loop(cfg, rx, worker_counters).await;
+            worker_loop(worker_cfg, rx, worker_counters).await;
         });
-        Self { tx, counters }
+        Self { tx, cfg, counters }
+    }
+
+    pub async fn update_config(&self, next: Option<DdnsConfig>) {
+        *self.cfg.write().await = next;
+    }
+
+    fn is_active(&self) -> bool {
+        self.cfg
+            .try_read()
+            .is_ok_and(|g| g.as_ref().is_some_and(|c| c.enabled))
     }
 
     pub fn enqueue_upsert(&self, scope_id: ScopeId, hostname: String, ip: IpAddr) {
-        if hostname.trim().is_empty() {
+        if hostname.trim().is_empty() || !self.is_active() {
             return;
         }
         if self
@@ -145,6 +223,9 @@ impl DdnsHandle {
     }
 
     pub fn enqueue_delete(&self, scope_id: ScopeId, hostname: Option<String>, ip: IpAddr) {
+        if !self.is_active() {
+            return;
+        }
         if self
             .tx
             .try_send(DdnsEvent::Delete {
@@ -173,15 +254,22 @@ struct WebhookPayload<'a> {
     ttl: u32,
 }
 
-async fn worker_loop(cfg: DdnsConfig, mut rx: mpsc::Receiver<DdnsEvent>, counters: Arc<Counters>) {
+async fn worker_loop(
+    cfg_lock: Arc<RwLock<Option<DdnsConfig>>>,
+    mut rx: mpsc::Receiver<DdnsEvent>,
+    counters: Arc<Counters>,
+) {
     let http = reqwest::Client::builder()
         .timeout(DDNS_TIMEOUT)
         .build()
         .ok();
-    let tsig_secret = cfg.tsig_secret.as_deref().and_then(decode_base64);
     let next_tx_id = AtomicU16::new(1);
 
     while let Some(ev) = rx.recv().await {
+        let Some(cfg) = cfg_lock.read().await.clone().filter(|c| c.enabled) else {
+            continue;
+        };
+        let tsig_secret = cfg.tsig_secret.as_deref().and_then(decode_base64);
         let res = process_event(
             &cfg,
             http.as_ref(),
@@ -696,7 +784,7 @@ mod tests {
         assert!(cfg.validate().is_empty());
 
         let counters = Arc::new(Counters::default());
-        let handle = DdnsHandle::spawn(cfg, counters.clone());
+        let handle = DdnsHandle::spawn(Some(cfg), counters.clone());
         handle.enqueue_upsert(
             ScopeId(1),
             "b200-01".into(),
