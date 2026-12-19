@@ -35,7 +35,7 @@
 
 核心设计机制（与 `lessord` 实现一一对应）：
 
-- **无状态双活 + 行锁串行化**：两个 `lessord` 通过 `--lease-pg` 写透同一个 PostgreSQL 16 实例，不做进程内租约缓存。并发抢占地址由单条条件 `INSERT ... ON CONFLICT ... DO UPDATE ... WHERE ...` 语句在 PostgreSQL 行锁下串行化，绝不出现双节点发重 IP。
+- **无状态双活 + 行锁串行化**：两个 `lessord` 通过 `--lease-pg`（在 `compose.ha.yml` 中使用等价环境变量 `LESSOR_LEASE_PG`，避免数据库密码出现在宿主机 `ps` / `/proc/*/cmdline` 中）写透同一个 PostgreSQL 16 实例，不做进程内租约缓存。并发抢占地址由单条条件 `INSERT ... ON CONFLICT ... DO UPDATE ... WHERE ...` 语句在 PostgreSQL 行锁下串行化，绝不出现双节点发重 IP。
 - **Fail-stop 安全红线**：当 PostgreSQL 不可达或不可写时，节点静默丢弃 DHCP 请求（`lessor_lease_storage_errors_total` 递增），同时 `/readyz` 返回 HTTP `503`（`writable: false`），绝不盲发冲突地址。
 - **配置跨节点热同步**：启用 `--pg-shared-config`（或环境变量 `LESSOR_PG_SHARED_CONFIG=true`）后，任意节点通过 Web UI 或 API 修改作用域、静态保留、DDNS/Webhook/全局设置时，会递增 `lessor_config` 表版本号；另一节点后台每 2 秒轮询检测版本推进并热加载，同时**保留各节点自身的本地 `listeners` / `listeners6`** 以适配多网卡/多主机监听。
 - **三级 RBAC + 审计日志**：通过 `LESSOR_TOKEN`（admin）、`LESSOR_OPERATOR_TOKEN`（operator）、`LESSOR_READONLY_TOKEN`（viewer）分层鉴权；`--audit-log` 以 `0600` 权限只追加记录所有 `/api/*` 写操作（含 401/403 拒绝）到 JSONL 文件。`/healthz`、`/readyz` 与 `/metrics` 不在 `/api/*` 下，供健康检查与 Prometheus 直接抓取。
@@ -230,7 +230,7 @@ curl -s http://127.0.0.1:8081/readyz
 在单台 Linux 宿主机上同时运行 `lessord-1` 和 `lessord-2`（验证/演示或双网卡部署）时：
 
 - **HTTP 端口隔离**：两个容器共享宿主机网络，默认分别监听 `8080` 和 `8081`（可通过 `ha.env` 改为不同管理 IP）。
-- **UDP 67 端口与网卡隔离**：Linux 上同一块物理网卡不能被两个未隔离的进程同时独占 `0.0.0.0:67`；单机同时跑两节点做直连服务时，需为两节点分别配置**不同的物理/VLAN 网卡**（`SO_BINDTODEVICE` 按网卡隔离），或在纯实验室验证时将 `LESSOR_NODE2_DHCP_PORT` 改为高位测试端口（如 `1067`）。
+- **UDP 67 端口与网卡隔离**：`lessord` 在创建 UDP 67 socket 时启用了 `SO_REUSEADDR`，因此在 Linux 上两个进程绑定同一块网卡的 `0.0.0.0:67` 不会直接报端口冲突，但**单播报文（DHCP Relay 转发包与客户端 `RENEW` 续租单播）只会被内核投递给其中一个 socket**，导致另一节点收不到单播而出现行为不对称。因此单机同时运行两节点时，必须为两节点分别配置**不同的物理/VLAN 网卡**（由 `SO_BINDTODEVICE` 按网卡隔离），或在纯实验室验证时将 `LESSOR_NODE2_DHCP_PORT` 改为高位测试端口（如 `1067`）；正式 HA 生产环境请将两个节点部署在两台独立 Linux 宿主机上。
 
 ---
 

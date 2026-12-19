@@ -96,6 +96,8 @@ services:
       - lessord-1-data:/var/lib/lessord
       - ./certs/ca.crt:/certs/ca.crt:ro
     environment:
+      # 通过 LESSOR_LEASE_PG（等价于 --lease-pg）传入含密码的 DSN，避免密码暴露在宿主机 ps / /proc/*/cmdline 中
+      LESSOR_LEASE_PG: postgres://${POSTGRES_USER:-lessor}:${POSTGRES_PASSWORD:?请在 ha.env 中设置 POSTGRES_PASSWORD}@${PG_HOST:-127.0.0.1}:${PG_PORT:-5432}/${POSTGRES_DB:-lessor}?sslmode=require
       LESSOR_TOKEN: ${LESSOR_TOKEN:?请在 ha.env 中设置管理员令牌 LESSOR_TOKEN}
       LESSOR_OPERATOR_TOKEN: ${LESSOR_OPERATOR_TOKEN:-}
       LESSOR_READONLY_TOKEN: ${LESSOR_READONLY_TOKEN:-}
@@ -103,7 +105,6 @@ services:
       LESSOR_LOG: ${LESSOR_LOG:-info}
     command:
       - --config=/var/lib/lessord/lessor.json
-      - --lease-pg=postgres://${POSTGRES_USER:-lessor}:${POSTGRES_PASSWORD:?请在 ha.env 中设置 POSTGRES_PASSWORD}@${PG_HOST:-127.0.0.1}:${PG_PORT:-5432}/${POSTGRES_DB:-lessor}?sslmode=require
       - --lease-pg-ca=/certs/ca.crt
       - --pg-shared-config
       - --audit-log=/var/lib/lessord/audit.jsonl
@@ -132,6 +133,7 @@ services:
       - lessord-2-data:/var/lib/lessord
       - ./certs/ca.crt:/certs/ca.crt:ro
     environment:
+      LESSOR_LEASE_PG: postgres://${POSTGRES_USER:-lessor}:${POSTGRES_PASSWORD:?请在 ha.env 中设置 POSTGRES_PASSWORD}@${PG_HOST:-127.0.0.1}:${PG_PORT:-5432}/${POSTGRES_DB:-lessor}?sslmode=require
       LESSOR_TOKEN: ${LESSOR_TOKEN:?请在 ha.env 中设置管理员令牌 LESSOR_TOKEN}
       LESSOR_OPERATOR_TOKEN: ${LESSOR_OPERATOR_TOKEN:-}
       LESSOR_READONLY_TOKEN: ${LESSOR_READONLY_TOKEN:-}
@@ -139,7 +141,6 @@ services:
       LESSOR_LOG: ${LESSOR_LOG:-info}
     command:
       - --config=/var/lib/lessord/lessor.json
-      - --lease-pg=postgres://${POSTGRES_USER:-lessor}:${POSTGRES_PASSWORD:?请在 ha.env 中设置 POSTGRES_PASSWORD}@${PG_HOST:-127.0.0.1}:${PG_PORT:-5432}/${POSTGRES_DB:-lessor}?sslmode=require
       - --lease-pg-ca=/certs/ca.crt
       - --pg-shared-config
       - --audit-log=/var/lib/lessord/audit.jsonl
