@@ -10,6 +10,7 @@
   里程碑 M0–M9 与验收判据。
 - [**架构**](architecture.md) —— 技术栈、分层、一个报文的旅程、平台差异、
   特权边界怎么切、为什么前后端一体、测试策略与欠账。
+- [**企业高可用与可观测性部署**](ha-deployment.md) —— 双活 `lessord`、PostgreSQL 16 TLS 租约与配置热同步、RBAC 审计与 Prometheus/Grafana 监控。
 
 ## 桌面端
 

@@ -1,0 +1,956 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Lessor DHCP Active-Active HA cluster overview (verified against lessord /metrics).",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Number of lessord instances currently reachable by Prometheus.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "green", "value": 2 }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(up{job=\"lessord\", node=~\"$node\"})",
+          "instant": true,
+          "legendFormat": "Online",
+          "refId": "A"
+        }
+      ],
+      "title": "Online Nodes",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Minimum process uptime across selected lessord nodes (drops highlight recent restarts).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "orange", "value": null },
+              { "color": "green", "value": 300 }
+            ]
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "min(lessor_uptime_seconds{job=\"lessord\", node=~\"$node\"})",
+          "instant": true,
+          "legendFormat": "Min Uptime",
+          "refId": "A"
+        }
+      ],
+      "title": "Min Node Uptime",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Total active leases across all scopes (deduplicated across HA nodes sharing PostgreSQL).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(max by (scope_id, scope) (lessor_scope_used{job=\"lessord\", node=~\"$node\"}))",
+          "legendFormat": "Active Leases",
+          "refId": "A"
+        }
+      ],
+      "title": "Active Leases",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Total allocatable IP addresses across all configured scopes.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "text", "value": null }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(max by (scope_id, scope) (lessor_scope_capacity{job=\"lessord\", node=~\"$node\"}))",
+          "instant": true,
+          "legendFormat": "Capacity",
+          "refId": "A"
+        }
+      ],
+      "title": "Total Pool Capacity",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Overall cluster address pool utilization percentage.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 1,
+          "mappings": [],
+          "max": 100,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 75 },
+              { "color": "red", "value": 90 }
+            ]
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "100 * sum(max by (scope_id, scope) (lessor_scope_used{job=\"lessord\", node=~\"$node\"})) / clamp_min(sum(max by (scope_id, scope) (lessor_scope_capacity{job=\"lessord\", node=~\"$node\"})), 1)",
+          "legendFormat": "Utilization",
+          "refId": "A"
+        }
+      ],
+      "title": "Pool Utilization",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Lease storage errors in the last 5 minutes (non-zero indicates PostgreSQL fail-stop drops).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "id": 6,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(lessor_lease_storage_errors_total{job=\"lessord\", node=~\"$node\"}[5m]))",
+          "instant": true,
+          "legendFormat": "Storage Errors",
+          "refId": "A"
+        }
+      ],
+      "title": "Lease Storage Errors (5m)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Cluster-wide DHCP packet handling rates (packets received, OFFER, ACK, NAK, drops).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 7,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(lessor_packets_total{job=\"lessord\", node=~\"$node\"}[5m]))",
+          "legendFormat": "Packets In",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(lessor_offers_total{job=\"lessord\", node=~\"$node\"}[5m]))",
+          "legendFormat": "OFFER",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(lessor_acks_total{job=\"lessord\", node=~\"$node\"}[5m]))",
+          "legendFormat": "ACK",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(lessor_naks_total{job=\"lessord\", node=~\"$node\"}[5m]))",
+          "legendFormat": "NAK",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(lessor_drops_total{job=\"lessord\", node=~\"$node\"}[5m]))",
+          "legendFormat": "Drops",
+          "refId": "E"
+        }
+      ],
+      "title": "DHCP Packet & Decision Rates (Cluster)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Active-active per-node packet reception and UDP reply dispatch rates.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 8,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rate(lessor_packets_total{job=\"lessord\", node=~\"$node\"}[5m])",
+          "legendFormat": "{{node}} packets/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rate(lessor_replies_sent_total{job=\"lessord\", node=~\"$node\"}[5m])",
+          "legendFormat": "{{node}} replies sent/s",
+          "refId": "B"
+        }
+      ],
+      "title": "Per-Node Traffic & Replies Sent",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Per-scope IP pool utilization percentage (deduplicated across HA nodes).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 1,
+          "mappings": [],
+          "max": 100,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 75 },
+              { "color": "red", "value": 90 }
+            ]
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 9,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true,
+        "valueMode": "color"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "100 * max by (scope_id, scope) (lessor_scope_used{job=\"lessord\", node=~\"$node\"}) / clamp_min(max by (scope_id, scope) (lessor_scope_capacity{job=\"lessord\", node=~\"$node\"}), 1)",
+          "instant": true,
+          "legendFormat": "{{scope}} (#{{scope_id}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Scope Pool Utilization (%)",
+      "type": "bargauge"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Allocated leases vs total capacity per scope over time.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "decimals": 0,
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 10,
+      "options": {
+        "legend": {
+          "calcs": ["lastNotNull", "max"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "max by (scope_id, scope) (lessor_scope_used{job=\"lessord\", node=~\"$node\"})",
+          "legendFormat": "{{scope}} (#{{scope_id}}) used",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "max by (scope_id, scope) (lessor_scope_capacity{job=\"lessord\", node=~\"$node\"})",
+          "legendFormat": "{{scope}} (#{{scope_id}}) capacity",
+          "refId": "B"
+        }
+      ],
+      "title": "Scope Used vs Capacity",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Storage fail-stop errors, UDP send failures, NAKs, and silent drops per node.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 20 },
+      "id": 11,
+      "options": {
+        "legend": {
+          "calcs": ["max", "lastNotNull"],
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rate(lessor_lease_storage_errors_total{job=\"lessord\", node=~\"$node\"}[5m])",
+          "legendFormat": "{{node}} storage errors",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rate(lessor_reply_errors_total{job=\"lessord\", node=~\"$node\"}[5m])",
+          "legendFormat": "{{node}} reply errors",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rate(lessor_naks_total{job=\"lessord\", node=~\"$node\"}[5m])",
+          "legendFormat": "{{node}} NAKs",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rate(lessor_drops_total{job=\"lessord\", node=~\"$node\"}[5m])",
+          "legendFormat": "{{node}} drops",
+          "refId": "D"
+        }
+      ],
+      "title": "Errors, NAKs & Storage Fail-Stop",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Asynchronous RFC 2136 DDNS update throughput and error rates.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 20 },
+      "id": 12,
+      "options": {
+        "legend": {
+          "calcs": ["max", "lastNotNull"],
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rate(lessor_ddns_updates_total{job=\"lessord\", node=~\"$node\"}[5m])",
+          "legendFormat": "{{node}} DDNS updates",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rate(lessor_ddns_errors_total{job=\"lessord\", node=~\"$node\"}[5m])",
+          "legendFormat": "{{node}} DDNS errors",
+          "refId": "B"
+        }
+      ],
+      "title": "DDNS Updates & Errors",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Asynchronous lease event Webhook delivery throughput and error rates.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 20 },
+      "id": 13,
+      "options": {
+        "legend": {
+          "calcs": ["max", "lastNotNull"],
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rate(lessor_webhook_deliveries_total{job=\"lessord\", node=~\"$node\"}[5m])",
+          "legendFormat": "{{node}} webhook deliveries",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "rate(lessor_webhook_errors_total{job=\"lessord\", node=~\"$node\"}[5m])",
+          "legendFormat": "{{node}} webhook errors",
+          "refId": "B"
+        }
+      ],
+      "title": "Webhook Deliveries & Errors",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Prometheus scrape availability per lessord node (1 = up, 0 = down).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "decimals": 0,
+          "max": 1,
+          "min": 0,
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 28 },
+      "id": 14,
+      "options": {
+        "legend": {
+          "calcs": ["lastNotNull"],
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "up{job=\"lessord\", node=~\"$node\"}",
+          "legendFormat": "{{node}} ({{instance}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Instance Scrape Availability (up)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lessor-prometheus"
+      },
+      "description": "Per-node process uptime reported by lessor_uptime_seconds.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 28 },
+      "id": 15,
+      "options": {
+        "legend": {
+          "calcs": ["lastNotNull"],
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lessor-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "lessor_uptime_seconds{job=\"lessord\", node=~\"$node\"}",
+          "legendFormat": "{{node}} uptime",
+          "refId": "A"
+        }
+      ],
+      "title": "Instance Uptime",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": ["lessor", "dhcp", "ha"],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".+",
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "lessor-prometheus"
+        },
+        "definition": "label_values(up{job=\"lessord\"}, node)",
+        "includeAll": true,
+        "label": "Node",
+        "multi": true,
+        "name": "node",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"lessord\"}, node)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Lessor DHCP HA Overview",
+  "uid": "lessor-ha-overview",
+  "version": 1
+}

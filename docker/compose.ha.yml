@@ -1,0 +1,234 @@
+# 企业级双活高可用（Active-Active HA）与可观测性部署编排。
+#
+# 包含组件：
+#   - lessord-1 / lessord-2：双活 DHCP 节点，共享 PostgreSQL 16 租约库与共享配置热同步
+#   - postgres：启用 TLS 的 PostgreSQL 16（持久化租约、行锁串行化竞争、lessor_config 配置同步）
+#   - prometheus：抓取两个 lessord 节点的 /metrics 端点
+#   - grafana：预置 Prometheus 数据源与 Lessor Overview 仪表盘
+#
+# 快速启动：
+#   1. sh docker/gen-pg-certs.sh
+#   2. cp docker/ha.env.example docker/ha.env   # 填入强密码与 RBAC 令牌
+#   3. docker compose -f docker/compose.ha.yml --env-file docker/ha.env up -d
+#
+# 关于 network_mode: host 的说明：
+#   - DHCP 首次握手（DISCOVER）发往 255.255.255.255，二层广播无法穿越 Docker NAT 桥接网络，
+#     且回包的源地址与 SO_BINDTODEVICE 隔离依赖宿主机物理/VLAN 网卡，因此 lessord 必须使用 host 网络。
+#   - 在单台 Linux 宿主机上同时运行 lessord-1 和 lessord-2 时：
+#       * 两个节点使用不同的管理 HTTP 端口（默认 8080 / 8081，或绑定各自的管理 IP）；
+#       * 直连模式下两个节点需在各自配置中绑定不同的物理/VLAN 网卡（Linux 下通过 SO_BINDTODEVICE 隔离），
+#         或在跨网段 DHCP 中继（Relay）拓扑中将两台独立宿主机分别部署 lessord-1 / lessord-2，
+#         交换机/路由器配置两条 ip helper-address 同时指向两台主机（详见 docs/ha-deployment.md）。
+
+name: lessor-ha
+
+x-lessord-common: &lessord-common
+  image: ${LESSOR_IMAGE:-willdockerhub/lessord:latest}
+  restart: unless-stopped
+  # DHCP 广播（255.255.255.255）与 SO_BINDTODEVICE 网卡隔离在 Linux 上必须使用 host 网络。
+  network_mode: host
+  # 丢弃所有默认能力，仅保留绑定 UDP 67（NET_BIND_SERVICE）以及旧内核 SO_BINDTODEVICE（NET_RAW）。
+  cap_drop:
+    - ALL
+  cap_add:
+    - NET_BIND_SERVICE
+    - NET_RAW
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp
+  depends_on:
+    postgres:
+      condition: service_healthy
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-lessor}
+      POSTGRES_USER: ${POSTGRES_USER:-lessor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 ha.env 中设置 POSTGRES_PASSWORD}
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/var/lib/postgresql/certs/server.crt
+      - -c
+      - ssl_key_file=/var/lib/postgresql/certs/server.key
+      - -c
+      - ssl_ca_file=/var/lib/postgresql/certs/ca.crt
+      - -c
+      - ssl_min_protocol_version=TLSv1.2
+    ports:
+      # 默认仅绑定宿主机回环地址供 host 网络的 lessord 访问；
+      # 多主机 HA 部署时可将 PG_BIND_ADDR 设为数据库内网 IP，并确保服务器证书 SAN 包含该 IP。
+      - "${PG_BIND_ADDR:-127.0.0.1}:${PG_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./certs/ca.crt:/var/lib/postgresql/certs/ca.crt:ro
+      - ./certs/server.crt:/var/lib/postgresql/certs/server.crt:ro
+      - ./certs/server.key:/var/lib/postgresql/certs/server.key:ro
+    networks:
+      - observability
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lessor} -d ${POSTGRES_DB:-lessor}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  lessord-1:
+    <<: *lessord-common
+    volumes:
+      - lessord-1-data:/var/lib/lessord
+      - ./certs/ca.crt:/certs/ca.crt:ro
+    environment:
+      LESSOR_TOKEN: ${LESSOR_TOKEN:?请在 ha.env 中设置管理员令牌 LESSOR_TOKEN}
+      LESSOR_OPERATOR_TOKEN: ${LESSOR_OPERATOR_TOKEN:-}
+      LESSOR_READONLY_TOKEN: ${LESSOR_READONLY_TOKEN:-}
+      LESSOR_PG_SHARED_CONFIG: "true"
+      LESSOR_LOG: ${LESSOR_LOG:-info}
+    command:
+      - --config=/var/lib/lessord/lessor.json
+      - --lease-pg=postgres://${POSTGRES_USER:-lessor}:${POSTGRES_PASSWORD:?请在 ha.env 中设置 POSTGRES_PASSWORD}@${PG_HOST:-127.0.0.1}:${PG_PORT:-5432}/${POSTGRES_DB:-lessor}?sslmode=require
+      - --lease-pg-ca=/certs/ca.crt
+      - --pg-shared-config
+      - --audit-log=/var/lib/lessord/audit.jsonl
+      - --dhcp-port=${LESSOR_NODE1_DHCP_PORT:-67}
+      - --http=${LESSOR_NODE1_HTTP_BIND:-0.0.0.0}:${LESSOR_NODE1_HTTP_PORT:-8080}
+    healthcheck:
+      # 首次在界面/API 建立启用作用域之前，/readyz 返回 503 属正常行为；
+      # 若 PostgreSQL 不可写或必要监听器未就绪，/readyz 同样翻红 503（Fail-stop）。
+      test:
+        - CMD
+        - curl
+        - --noproxy
+        - "*"
+        - -fsS
+        - --max-time
+        - "4"
+        - http://${LESSOR_NODE1_HEALTH_HOST:-127.0.0.1}:${LESSOR_NODE1_HTTP_PORT:-8080}/readyz
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  lessord-2:
+    <<: *lessord-common
+    volumes:
+      - lessord-2-data:/var/lib/lessord
+      - ./certs/ca.crt:/certs/ca.crt:ro
+    environment:
+      LESSOR_TOKEN: ${LESSOR_TOKEN:?请在 ha.env 中设置管理员令牌 LESSOR_TOKEN}
+      LESSOR_OPERATOR_TOKEN: ${LESSOR_OPERATOR_TOKEN:-}
+      LESSOR_READONLY_TOKEN: ${LESSOR_READONLY_TOKEN:-}
+      LESSOR_PG_SHARED_CONFIG: "true"
+      LESSOR_LOG: ${LESSOR_LOG:-info}
+    command:
+      - --config=/var/lib/lessord/lessor.json
+      - --lease-pg=postgres://${POSTGRES_USER:-lessor}:${POSTGRES_PASSWORD:?请在 ha.env 中设置 POSTGRES_PASSWORD}@${PG_HOST:-127.0.0.1}:${PG_PORT:-5432}/${POSTGRES_DB:-lessor}?sslmode=require
+      - --lease-pg-ca=/certs/ca.crt
+      - --pg-shared-config
+      - --audit-log=/var/lib/lessord/audit.jsonl
+      - --dhcp-port=${LESSOR_NODE2_DHCP_PORT:-67}
+      - --http=${LESSOR_NODE2_HTTP_BIND:-0.0.0.0}:${LESSOR_NODE2_HTTP_PORT:-8081}
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - --noproxy
+        - "*"
+        - -fsS
+        - --max-time
+        - "4"
+        - http://${LESSOR_NODE2_HEALTH_HOST:-127.0.0.1}:${LESSOR_NODE2_HTTP_PORT:-8081}/readyz
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v2.55.1}
+    restart: unless-stopped
+    # 让桥接网络内的 Prometheus 通过 host.docker.internal 访问 host 网络下的 lessord-1/2。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-lifecycle
+    ports:
+      - "${PROMETHEUS_BIND_ADDR:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus.ha.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks:
+      - observability
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  grafana:
+    image: ${GRAFANA_IMAGE:-grafana/grafana:11.5.2}
+    restart: unless-stopped
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?请在 ha.env 中设置 GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/lessor-overview.json
+    ports:
+      - "${GRAFANA_BIND_ADDR:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks:
+      - observability
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  observability:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  lessord-1-data:
+  lessord-2-data:
+  prometheus-data:
+  grafana-data:

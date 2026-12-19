@@ -1,0 +1,33 @@
+# Prometheus 配置：抓取双活 lessord 节点（lessord-1 / lessord-2）的 /metrics 端点。
+#
+# 注意：
+#   - /metrics 端点不受 RBAC 令牌（/api/* 守卫）拦截，Prometheus 可直接抓取；
+#     生产环境建议通过防火墙或绑定管理网段 IP 限制对 8080/8081 的访问来源。
+#   - 单机测试/单机编排默认通过 host.docker.internal 访问 host 网络上的两个 lessord 实例。
+#   - 双物理主机/双虚拟机生产部署时，请将 targets 替换为两台宿主机的实际管理 IP:端口
+#     （例如 10.0.0.11:8080 与 10.0.0.12:8080）。
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: lessord
+    metrics_path: /metrics
+    scrape_timeout: 5s
+    static_configs:
+      - targets:
+          - host.docker.internal:8080
+        labels:
+          node: lessord-1
+          role: active
+      - targets:
+          - host.docker.internal:8081
+        labels:
+          node: lessord-2
+          role: active
+
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - 127.0.0.1:9090
