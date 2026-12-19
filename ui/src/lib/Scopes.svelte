@@ -11,6 +11,13 @@
   } from './api.js'
   import Reservations from './Reservations.svelte'
   import NewScope from './NewScope.svelte'
+  import DhcpOptionsEditor from './DhcpOptionsEditor.svelte'
+  import {
+    DEFAULT_RESERVATION_IDENTIFIERS,
+    buildAdvancedPayload,
+    createAdvancedDraft,
+    scopeAdvancedBadges,
+  } from './dhcpOptions.js'
 
   let { scopes = [], scopes6 = [], listeners = [], onchange, oncreated = null } = $props()
 
@@ -101,6 +108,7 @@
     bootNextServer: '',
     bootServerName: '',
   })
+  let advDraft = $state(createAdvancedDraft())
 
   const BOOT_POLICY_LABEL = {
     all: 'PXE + HTTP Boot',
@@ -168,6 +176,7 @@
       bootNextServer: s.boot?.nextServer ?? '',
       bootServerName: s.boot?.serverName ?? '',
     }
+    advDraft = createAdvancedDraft(s)
     if (!s.viaRelay) void loadLocalAddrs()
   }
 
@@ -203,6 +212,12 @@
       err = '名称、完整地址池（或仅静态保留作用域）和不少于 30 秒的租期为必填项'
       return
     }
+    const advResult = buildAdvancedPayload(advDraft)
+    if (!advResult.ok) {
+      err = advResult.error
+      return
+    }
+    const adv = advResult.payload
     const body = {
       name,
       // 显式 null 是清空网关；后端用双层 Option 区分它与“不修改”。
@@ -224,6 +239,25 @@
       (nextBoot.serverName ?? '') !== (s.boot?.serverName ?? '')
     if (bootChanged) {
       body.boot = Object.keys(nextBoot).length > 0 ? nextBoot : null
+    }
+    const prevIds =
+      Array.isArray(s.reservationIdentifiers) && s.reservationIdentifiers.length > 0
+        ? s.reservationIdentifiers
+        : DEFAULT_RESERVATION_IDENTIFIERS
+    if (JSON.stringify(adv.reservationIdentifiers) !== JSON.stringify(prevIds)) {
+      body.reservationIdentifiers = adv.reservationIdentifiers
+    }
+    if (JSON.stringify(adv.ntpServers) !== JSON.stringify(s.ntpServers ?? [])) {
+      body.ntpServers = adv.ntpServers
+    }
+    if (JSON.stringify(adv.domainSearch) !== JSON.stringify(s.domainSearch ?? [])) {
+      body.domainSearch = adv.domainSearch
+    }
+    if (JSON.stringify(adv.staticRoutes) !== JSON.stringify(s.staticRoutes ?? [])) {
+      body.staticRoutes = adv.staticRoutes
+    }
+    if (JSON.stringify(adv.customOptions) !== JSON.stringify(s.customOptions ?? [])) {
+      body.customOptions = adv.customOptions
     }
     if (!s.viaRelay && draft.serverKey) {
       const [addr, prefixText] = draft.serverKey.split('/')
@@ -273,6 +307,7 @@
 {:else}
   <div class="grid">
     {#each scopes as s (s.id)}
+      {@const badges = scopeAdvancedBadges(s)}
       <section class="card">
         <div class="head">
           <h2>{s.name}</h2>
@@ -310,6 +345,14 @@
             <dd>{BOOT_POLICY_LABEL[s.bootPolicy] ?? s.bootPolicy}</dd>
           {/if}
         </dl>
+
+        {#if badges.length > 0}
+          <div class="opt-badges">
+            {#each badges as b (b.label)}
+              <span class="pill {b.tone}" title={b.title}>{b.label}</span>
+            {/each}
+          </div>
+        {/if}
 
         {#if !s.viaRelay && s.listenerPresent === false}
           <p class="stale">
@@ -423,6 +466,7 @@
                 <button type="button" class="chip" onclick={clearBootDraft}>清空全部引导参数</button>
               </div>
             </details>
+            <DhcpOptionsEditor bind:draft={advDraft} />
             {#if s.viaRelay}
               <p class="hint">Relay 网段、前缀和服务方式不可原地修改；它们决定 giaddr 匹配规则，需新建作用域后再停用旧作用域。</p>
             {:else}
@@ -584,6 +628,16 @@
   dd { margin: 0; text-align: right; }
   /* 引导 URL 往往很长，撑开卡片会把整个列表挤变形 */
   dd.boot { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .opt-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin: -4px 0 10px;
+  }
+  .opt-badges .pill {
+    font-size: 11px;
+    padding: 1px 6px;
+  }
   .usage {
     display: flex;
     align-items: center;
