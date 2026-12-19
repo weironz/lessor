@@ -1,6 +1,13 @@
 <script>
   // 静态保留：把某个客户端钉死到固定地址，并支持单机级网络引导覆盖。
-  import { addReservation, deleteReservation, getReservations, patchReservation } from './api.js'
+  import {
+    addReservation,
+    deleteReservation,
+    exportReservationsCsv,
+    getReservations,
+    importReservationsCsv,
+    patchReservation,
+  } from './api.js'
 
   let { scope, onchange } = $props()
 
@@ -15,6 +22,10 @@
   let bootHttpUrl = $state('')
   let busy = $state(false)
   let err = $state(null)
+  let csvOpen = $state(false)
+  let csvText = $state('')
+  let csvReplace = $state(false)
+  let csvMsg = $state(null)
 
   function bootOverrideLabel(boot) {
     if (!boot) return null
@@ -129,10 +140,96 @@
       busy = false
     }
   }
+
+  async function downloadCsv() {
+    err = null
+    try {
+      const text = await exportReservationsCsv(scope.id)
+      const blob = new Blob([text], { type: 'text/csv;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `scope-${scope.id}-reservations.csv`
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch (e2) {
+      err = e2.message
+    }
+  }
+
+  function onCsvFile(e) {
+    const file = e.target.files?.[0]
+    if (!file) return
+    file.text().then((t) => {
+      csvText = t
+      csvMsg = null
+    })
+  }
+
+  async function runCsvImport(dryRun) {
+    if (!csvText.trim()) return
+    busy = true
+    err = null
+    csvMsg = null
+    try {
+      const res = await importReservationsCsv(scope.id, {
+        csv: csvText,
+        replace: csvReplace,
+        dryRun,
+      })
+      csvMsg = dryRun
+        ? `校验通过：共 ${res.imported} 条可导入`
+        : `已导入 ${res.imported} 条保留${res.replaced ? '（已覆盖原列表）' : ''}`
+      if (!dryRun) {
+        csvText = ''
+        await refreshList()
+        onchange?.()
+      }
+    } catch (e2) {
+      err = e2.message
+    } finally {
+      busy = false
+    }
+  }
 </script>
 
 <div class="box">
-  <p class="cnt">已有 {loaded ? items.length : scope.reservations} 条保留</p>
+  <div class="box-head">
+    <p class="cnt">已有 {loaded ? items.length : scope.reservations} 条保留</p>
+    <div class="csv-acts">
+      <button type="button" class="ghost small" onclick={() => (csvOpen = !csvOpen)}>
+        {csvOpen ? '收起批量导入' : '批量导入 CSV'}
+      </button>
+      {#if (loaded ? items.length : scope.reservations) > 0}
+        <button type="button" class="ghost small" onclick={downloadCsv}>导出 CSV</button>
+      {/if}
+    </div>
+  </div>
+  {#if csvOpen}
+    <div class="csv-panel">
+      <p class="hint">每行格式：<code>MAC或opt61,IP,主机名,自定义httpUrl,禁网启(true/false)</code>（后三列可选）。</p>
+      <input type="file" accept=".csv,text/csv,text/plain" onchange={onCsvFile} />
+      <textarea
+        rows="4"
+        bind:value={csvText}
+        spellcheck="false"
+        placeholder="00:11:22:33:44:01,10.2.40.11,b200-01&#10;00:11:22:33:44:02,10.2.40.12,b200-02,,true"
+      ></textarea>
+      <label class="chk">
+        <input type="checkbox" bind:checked={csvReplace} />
+        覆盖当前作用域已有全部保留（不勾则按 MAC 增量合并）
+      </label>
+      {#if csvMsg}<p class="ok-msg">{csvMsg}</p>{/if}
+      <div class="row">
+        <button type="button" class="ghost" disabled={busy || !csvText.trim()} onclick={() => runCsvImport(true)}>
+          先校验（试跑）
+        </button>
+        <button type="button" disabled={busy || !csvText.trim()} onclick={() => runCsvImport(false)}>
+          确认导入
+        </button>
+      </div>
+    </div>
+  {/if}
   {#if loading && !loaded}
     <p class="hint">加载保留列表中…</p>
   {:else if items.length > 0}
@@ -207,6 +304,38 @@
     border-top: 1px dashed var(--line);
   }
   .cnt { margin: 0 0 8px; font-size: 12.5px; color: var(--muted); }
+  .box-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .box-head .cnt { margin: 0; }
+  .csv-acts { display: flex; gap: 6px; }
+  .csv-panel {
+    margin-bottom: 12px;
+    padding: 10px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .csv-panel textarea {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 8px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+  }
+  .chk { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+  .ok-msg { margin: 0; font-size: 12px; color: var(--ok); }
   .list {
     list-style: none;
     margin: 0 0 10px;

@@ -6,7 +6,9 @@
     fmtDuration,
     getAuthToken,
     getLeases,
+    getLeases6,
     getLogs,
+    getScopes6,
     getState,
     setAuthToken,
     setUnauthorizedHandler,
@@ -27,6 +29,8 @@
   let status = $state('connecting')
   let state = $state(null)
   let leases = $state([])
+  let scopes6 = $state([])
+  let leases6 = $state([])
   let packets = $state([])
   let devicesVersion = $state(0)
   let error = $state(null)
@@ -53,10 +57,17 @@
     const runOnce = async () => {
       const seq = ++refreshSeq
       try {
-        const [nextState, nextLeases] = await Promise.all([getState(), getLeases()])
+        const [nextState, nextLeases, nextScopes6, nextLeases6] = await Promise.all([
+          getState(),
+          getLeases(),
+          getScopes6().catch(() => []),
+          getLeases6().catch(() => []),
+        ])
         if (seq === refreshSeq) {
           state = nextState
           leases = nextLeases
+          scopes6 = nextScopes6
+          leases6 = nextLeases6
           error = null
         }
       } catch (e) {
@@ -179,7 +190,7 @@
 
   // 服务起来了但一个作用域都没有 —— 这不是错误状态，是"还没开工"。
   // 此时整个界面就是一张开工表单，不摆一堆空标签页。
-  const needsSetup = $derived(state !== null && state.scopes.length === 0)
+  const needsSetup = $derived(state !== null && state.scopes.length === 0 && scopes6.length === 0)
 
   const statusLabel = $derived(
     { online: '已连接', offline: '连接中断', connecting: '连接中' }[status] ?? status,
@@ -299,16 +310,22 @@
   {#if tab === 'scopes'}
     <Scopes
       scopes={state?.scopes ?? []}
+      {scopes6}
       listeners={state?.listeners ?? []}
       onchange={refresh}
       oncreated={beginDiscovery}
     />
   {:else if tab === 'leases'}
-    <Leases {leases} observing={state?.observing ?? false} onchange={refresh} />
+    <Leases {leases} {leases6} observing={state?.observing ?? false} onchange={refresh} />
   {:else if tab === 'events'}
     <Events {packets} onclear={() => (packets = [])} />
   {:else if tab === 'settings'}
-    <Settings settings={state?.discovery} onchange={refresh} />
+    <Settings
+      settings={state?.discovery}
+      ddns={state?.ddns ?? null}
+      webhooks={state?.webhooks ?? []}
+      onchange={refresh}
+    />
   {:else}
     <Discover
       scopes={state?.scopes ?? []}

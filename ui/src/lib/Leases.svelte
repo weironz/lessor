@@ -10,7 +10,7 @@
     revokeLease,
   } from './api.js'
 
-  let { leases = [], observing = false, onchange } = $props()
+  let { leases = [], leases6 = [], observing = false, onchange } = $props()
   const AUTO_PROBE_STALE_SECS = 30
   let busy = $state(null)
   let pinning = $state(null)
@@ -208,7 +208,7 @@
 {#if err}<p class="err">{err}</p>{/if}
 {#if notice}<p class="notice">{notice}</p>{/if}
 
-{#if leases.length === 0}
+{#if leases.length === 0 && leases6.length === 0}
   <div class="empty">还没有租约。设备接上并发出 DHCP 请求后会出现在这里。</div>
 {:else}
   <div class="toolbar">
@@ -352,6 +352,34 @@
       </table>
     </div>
   {/if}
+
+  {#if leases6.length > 0}
+    <h3 class="sub-v6">DHCPv6 租约（{leases6.length}）</h3>
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr>
+            <th>IPv6 地址 / 前缀</th>
+            <th>DUID / IAID</th>
+            <th>主机名</th>
+            <th>状态</th>
+            <th>剩余</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each leases6 as l6 (`${l6.scopeId}-${l6.ip}`)}
+            <tr>
+              <td class="mono">{l6.ip}{l6.prefixLen && l6.prefixLen < 128 ? `/${l6.prefixLen}` : ''}</td>
+              <td class="mono">{l6.duid} <span class="muted">#{l6.iaid}</span></td>
+              <td>{l6.hostname ?? '—'}</td>
+              <td><span class="pill {STATE_STYLE[l6.state] ?? ''}">{l6.state}</span></td>
+              <td class="mono">{fmtDuration(l6.expiresAt - nowSec)}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -362,6 +390,11 @@
     color: var(--danger);
     border-radius: var(--radius);
     font-size: 13px;
+  }
+  .sub-v6 {
+    margin: 20px 0 8px;
+    font-size: 13px;
+    color: var(--muted);
   }
   .notice {
     margin: 0 0 12px;

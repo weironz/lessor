@@ -148,6 +148,47 @@ export const getDevices = ({ kind, scopeId } = {}) => {
 export const patchSettings = (body) =>
   json('/api/settings', { method: 'PATCH', body: JSON.stringify(body) })
 
+export const testDdns = (body) =>
+  json('/api/ddns/test', {
+    method: 'POST',
+    body: body ? JSON.stringify(body) : undefined,
+  })
+
+export const testWebhook = (body) =>
+  json('/api/webhooks/test', { method: 'POST', body: JSON.stringify(body) })
+
+export const getScopes6 = () => json('/api/v6/scopes')
+export const createScope6 = (body) =>
+  json('/api/v6/scopes', { method: 'POST', body: JSON.stringify(body) })
+export const deleteScope6 = (id) => json(`/api/v6/scopes/${id}`, { method: 'DELETE' })
+export const getLeases6 = () => json('/api/v6/leases')
+
+export const importReservationsCsv = (id, body) =>
+  json(`/api/scopes/${id}/reservations/import`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+
+async function downloadText(path) {
+  const headers = {}
+  const token = getAuthToken()
+  if (token) headers.authorization = `Bearer ${token}`
+  const res = await fetch(path, { headers })
+  if (!res.ok) {
+    if (res.status === 401) unauthorizedHandler?.()
+    throw new Error(`${res.status} ${res.statusText}`)
+  }
+  return res.text()
+}
+
+export const exportReservationsCsv = (id) =>
+  downloadText(`/api/scopes/${id}/reservations.csv`)
+
+export const exportConfigJson = () => downloadText('/api/config/export')
+
+export const importConfigJson = (cfg) =>
+  json('/api/config/import', { method: 'POST', body: JSON.stringify(cfg) })
+
 /// 连事件流。断开后自动重连 —— 服务重启不该让界面变成死的。
 export function connectEvents({ onEvent, onStatus }) {
   let ws = null
