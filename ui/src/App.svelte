@@ -184,6 +184,9 @@
   const statusLabel = $derived(
     { online: '已连接', offline: '连接中断', connecting: '连接中' }[status] ?? status,
   )
+  const roleLabel = $derived(
+    { admin: '管理员', operator: '运维', viewer: '只读' }[state?.role] ?? null,
+  )
   const hasProbe = $derived(leases.some((l) => l.reachability != null))
   const onlineLeaseCount = $derived(leases.filter((l) => l.reachability?.online === true).length)
 </script>
@@ -212,9 +215,9 @@
         class="token-btn"
         class:configured={hasToken}
         onclick={openTokenModal}
-        title="服务端已启用 --token 写操作鉴权，点击配置访问令牌（仅保存在当前会话）"
+        title="服务端已启用令牌鉴权（支持管理员/运维/只读分级），点击配置访问令牌（仅保存在当前会话）"
       >
-        {hasToken ? '已配令牌' : '输入令牌'}
+        {hasToken ? (roleLabel ? `令牌：${roleLabel}` : '已配令牌') : '输入令牌'}
       </button>
     {/if}
     <span class="pill {status === 'online' ? 'ok' : 'danger'}">{statusLabel}</span>

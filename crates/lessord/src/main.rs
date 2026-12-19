@@ -4,6 +4,7 @@
 //! 顺带开一个 HTTP 端口几乎是免费的。界面则是普通权限的纯客户端。
 
 mod api;
+mod audit;
 mod boot;
 mod capture;
 mod config;
@@ -201,10 +202,23 @@ struct Cli {
     #[arg(long, value_name = "秒", value_parser = clap::value_parser!(u64).range(5..))]
     idle_exit: Option<u64>,
 
-    /// 管理接口的访问令牌。给了就强制校验（写操作必须带），
+    /// 管理接口的管理员访问令牌（admin）。给了就强制校验写操作，
     /// 不给则只有本机能用（默认只听 127.0.0.1）。
     #[arg(long, value_name = "TOKEN", env = "LESSOR_TOKEN")]
     token: Option<String>,
+
+    /// 运维级访问令牌（operator）：可管理静态保留、httpUrl 切换、租约撤销/探测与设备发现，
+    /// 但不能增删改作用域或全局设置。
+    #[arg(long, value_name = "TOKEN", env = "LESSOR_OPERATOR_TOKEN")]
+    operator_token: Option<String>,
+
+    /// 只读访问令牌（viewer）。配置后所有 `/api/*` 只读接口与事件流也强制校验令牌。
+    #[arg(long, value_name = "TOKEN", env = "LESSOR_READONLY_TOKEN")]
+    readonly_token: Option<String>,
+
+    /// 管理写操作审计日志落盘路径（JSONL 只追加格式）。不给时仅保留内存环形缓冲。
+    #[arg(long, value_name = "路径", env = "LESSOR_AUDIT_LOG")]
+    audit_log: Option<PathBuf>,
 }
 
 /// 解析命令行之后要交给主流程的一切。
@@ -214,6 +228,9 @@ struct Started {
     http: SocketAddr,
     reap_secs: u64,
     token: Option<String>,
+    operator_token: Option<String>,
+    readonly_token: Option<String>,
+    audit_log: Option<PathBuf>,
     open: bool,
     lease_db: Option<PathBuf>,
     lease_pg: Option<String>,
@@ -350,6 +367,9 @@ impl Cli {
             http: self.http,
             reap_secs: self.reap_secs,
             token: self.token.clone(),
+            operator_token: self.operator_token.clone(),
+            readonly_token: self.readonly_token.clone(),
+            audit_log: self.audit_log.clone(),
             open: self.open,
             lease_db: self.lease_db.clone(),
             lease_pg: self.lease_pg.clone(),
@@ -458,6 +478,9 @@ async fn main() -> Result<()> {
         http: http_addr,
         reap_secs,
         token,
+        operator_token,
+        readonly_token,
+        audit_log,
         open,
         lease_db,
         lease_pg,
@@ -549,8 +572,18 @@ async fn main() -> Result<()> {
     let discovery_path = config_path
         .as_ref()
         .map(|path| path.with_extension("discoveries.json"));
+    let auth = audit::AuthConfig::new(token, operator_token, readonly_token);
+    let audit = match &audit_log {
+        Some(path) => {
+            let log = audit::AuditLog::with_file(path)?;
+            info!(path = %path.display(), "管理审计日志已启用");
+            log
+        }
+        None => audit::AuditLog::memory(),
+    };
     let mut state = AppState::new(cfg.clone())
-        .with_token(token)
+        .with_auth(auth)
+        .with_audit_log(audit)
         .with_listener_spawner(new_listener_tx)
         .with_config_path(config_path)
         .with_discovery_path(discovery_path)

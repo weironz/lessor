@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/api/state", get(get_state))
         .route("/api/logs", get(get_logs))
+        .route("/api/audit", get(get_audit))
         .route("/api/leases", get(get_leases).delete(clear_leases))
         .route("/api/leases/probe", post(probe_leases))
         .route("/api/leases/{scope_id}/{ip}", delete(revoke_lease))
@@ -130,26 +131,64 @@ async fn metrics(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-// ---------- 写操作守卫 ----------
+// ---------- RBAC 权限守卫与审计记录 ----------
 
-/// 拦住两类风险，只作用于写操作（GET 不受影响）：
+fn extract_bearer_token(req: &axum::extract::Request) -> Option<String> {
+    if let Some(tok) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        return Some(tok.to_owned());
+    }
+    // 浏览器 WebSocket 无法自定义 Authorization 头；仅在 /api/events 上回退读取 ?token=...
+    if req.uri().path() == "/api/events"
+        && let Some(q) = req.uri().query()
+    {
+        for pair in q.split('&') {
+            if let Some(val) = pair.strip_prefix("token=")
+                && !val.is_empty()
+            {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 拦住三类风险并记录所有管理写操作审计日志：
 ///
-/// 1. **DNS rebinding**：浏览器可以被诱导把某个恶意域名解析到 127.0.0.1，
-///    然后用页面脚本打本机的管理接口。校验 Host 头只允许 IP 字面量形式，
-///    域名一律拒绝 —— 我们从不需要通过域名访问自己。
-/// 2. **越权**：配了 `--token` 时写操作必须带 `Authorization: Bearer <token>`。
-///
-/// 只读接口不设防是有意的：默认只监听 127.0.0.1，读到的也只是本机网络状态。
+/// 1. **DNS rebinding**：写操作校验 Host 头只允许 IP 字面量形式；
+/// 2. **RBAC 分级越权**：支持 `--token`（admin）、`--operator-token`（operator）、
+///    `--readonly-token`（viewer）。仅配 `--readonly-token` 时也保护 `/api/*` 只读接口；
+/// 3. **操作审计**：所有 `/api/*` 写操作（含 401/403 拒绝）均记入审计日志。
 async fn guard(
     State(state): State<AppState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let is_write = !matches!(
-        req.method(),
-        &axum::http::Method::GET | &axum::http::Method::HEAD
-    );
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let is_write = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD);
+
     if !is_write {
+        if is_api && state.read_auth_required() {
+            let presented = extract_bearer_token(&req);
+            if state
+                .check_auth(presented.as_deref(), crate::audit::Role::Viewer)
+                .is_err()
+            {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ApiError {
+                        error: "需要 Authorization: Bearer <token>".into(),
+                    }),
+                )
+                    .into_response();
+            }
+        }
         return next.run(req).await;
     }
 
@@ -163,6 +202,17 @@ async fn guard(
                 .map(axum::http::uri::Authority::as_str)
         });
     if !host.is_some_and(is_ip_literal_host) {
+        if is_api {
+            state.record_audit(crate::audit::AuditEntry {
+                at: now(),
+                role: "anonymous".into(),
+                method: method.as_str().to_owned(),
+                path,
+                status: StatusCode::FORBIDDEN.as_u16(),
+                ok: false,
+                detail: Some("Host 不是 IP 字面量，拒绝可能的 DNS rebinding".into()),
+            });
+        }
         return (
             StatusCode::FORBIDDEN,
             Json(ApiError {
@@ -172,22 +222,65 @@ async fn guard(
             .into_response();
     }
 
-    let presented = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    if !state.authorize(presented) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ApiError {
-                error: "需要 Authorization: Bearer <token>".into(),
-            }),
-        )
-            .into_response();
-    }
+    let presented = extract_bearer_token(&req);
+    let required = crate::audit::required_role(&method, &path);
+    let role = match state.check_auth(presented.as_deref(), required) {
+        Ok(role) => role,
+        Err(crate::audit::AuthError::Unauthorized) => {
+            if is_api {
+                state.record_audit(crate::audit::AuditEntry {
+                    at: now(),
+                    role: "anonymous".into(),
+                    method: method.as_str().to_owned(),
+                    path,
+                    status: StatusCode::UNAUTHORIZED.as_u16(),
+                    ok: false,
+                    detail: Some("缺少或无效的访问令牌".into()),
+                });
+            }
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(ApiError {
+                    error: "需要 Authorization: Bearer <token>".into(),
+                }),
+            )
+                .into_response();
+        }
+        Err(crate::audit::AuthError::Forbidden { actual, required }) => {
+            let msg = format!(
+                "当前角色 {} 无权执行此操作，需要 {} 权限",
+                actual.as_str(),
+                required.as_str()
+            );
+            if is_api {
+                state.record_audit(crate::audit::AuditEntry {
+                    at: now(),
+                    role: actual.as_str().to_owned(),
+                    method: method.as_str().to_owned(),
+                    path,
+                    status: StatusCode::FORBIDDEN.as_u16(),
+                    ok: false,
+                    detail: Some(msg.clone()),
+                });
+            }
+            return (StatusCode::FORBIDDEN, Json(ApiError { error: msg })).into_response();
+        }
+    };
 
-    next.run(req).await
+    let res = next.run(req).await;
+    if is_api {
+        let status = res.status();
+        state.record_audit(crate::audit::AuditEntry {
+            at: now(),
+            role: role.as_str().to_owned(),
+            method: method.as_str().to_owned(),
+            path,
+            status: status.as_u16(),
+            ok: status.is_success(),
+            detail: None,
+        });
+    }
+    res
 }
 
 #[derive(Serialize)]
@@ -623,6 +716,11 @@ struct StateResponse {
     discovery: DiscoverySettings,
     /// 写操作是否需要令牌。界面据此决定要不要提示输入。
     auth_required: bool,
+    /// 只读接口是否也需要令牌（配置了 `--readonly-token` 时为 true）。
+    read_auth_required: bool,
+    /// 当前请求对应的角色（`admin` / `operator` / `viewer`，未携带有效令牌时为 `None`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<crate::audit::Role>,
     /// 是否处于 `--observe` 只看不答模式（前端与自动化据此避免触发主动发包接口）。
     observing: bool,
     /// "监听中但一个请求都没收到"时的提示；正常收包时为 `None`。
@@ -633,7 +731,14 @@ struct StateResponse {
     quiet_hint: Option<&'static str>,
 }
 
-async fn get_state(State(st): State<AppState>) -> Json<StateResponse> {
+async fn get_state(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Json<StateResponse> {
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
     let quiet_note = crate::health::quiet_note(&st);
     Json(StateResponse {
         version: env!("CARGO_PKG_VERSION"),
@@ -643,6 +748,8 @@ async fn get_state(State(st): State<AppState>) -> Json<StateResponse> {
         listeners: st.listeners().await,
         discovery: st.discovery_settings().await,
         auth_required: st.auth_enabled(),
+        read_auth_required: st.read_auth_required(),
+        role: st.effective_role(presented),
         observing: st.observing(),
         quiet_hint: quiet_note.is_some().then(crate::health::quiet_hint),
         quiet_note,
@@ -673,6 +780,27 @@ async fn get_logs(
         )
         .await,
     )
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AuditQuery {
+    role: Option<String>,
+    method: Option<String>,
+    path: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_audit(
+    State(st): State<AppState>,
+    Query(query): Query<AuditQuery>,
+) -> Json<Vec<crate::audit::AuditEntry>> {
+    Json(st.audit_entries(
+        query.role.as_deref(),
+        query.method.as_deref(),
+        query.path.as_deref(),
+        query.limit,
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -2146,5 +2274,144 @@ mod tests {
         server.abort();
         server2.abort();
         server3.abort();
+    }
+
+    async fn http_call_with_token(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.unwrap_or("");
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let ct = if body.is_some() {
+            "Content-Type: application/json\r\n"
+        } else {
+            ""
+        };
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth}{ct}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            addr.port(),
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf);
+        let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (code, resp_body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn rbac_tokens_and_audit_log_enforce_roles_and_record_mutations() {
+        let mut scope = lessor_core::Scope::new(1, "prod", Ipv4Addr::new(10, 40, 0, 0), 24);
+        scope.pools = vec![
+            lessor_core::Range::new(Ipv4Addr::new(10, 40, 0, 100), Ipv4Addr::new(10, 40, 0, 200))
+                .unwrap(),
+        ];
+        let state = AppState::new(crate::config::Config {
+            listeners: vec![Listener {
+                server_ip: Ipv4Addr::new(10, 40, 0, 1),
+                iface: None,
+            }],
+            scopes: vec![scope],
+            discovery: Default::default(),
+        })
+        .with_auth(crate::audit::AuthConfig::new(
+            Some("adm-tok".into()),
+            Some("op-tok".into()),
+            Some("ro-tok".into()),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        // /healthz 免鉴权，但配了 --readonly-token 后 /api/* 只读也要求令牌
+        let (code, _) = http_call_with_token(addr, "GET", "/healthz", None, None).await;
+        assert_eq!(code, 200);
+        let (code, _) = http_call_with_token(addr, "GET", "/api/state", None, None).await;
+        assert_eq!(code, 401);
+
+        // Viewer 可读 /api/state 且返回 role=viewer，但不能加保留（403）
+        let (code, body) =
+            http_call_with_token(addr, "GET", "/api/state", Some("ro-tok"), None).await;
+        assert_eq!(code, 200);
+        let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(st["role"], "viewer");
+        assert_eq!(st["readAuthRequired"], true);
+
+        let res_body = r#"{"client":"aa:bb:cc:dd:ee:01","ip":"10.40.0.50","hostname":"node-1"}"#;
+        let (code, _) = http_call_with_token(
+            addr,
+            "POST",
+            "/api/scopes/1/reservations",
+            Some("ro-tok"),
+            Some(res_body),
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        // Operator 可以加静态保留（201），但不能改全局设置或删作用域（403）
+        let (code, _) = http_call_with_token(
+            addr,
+            "POST",
+            "/api/scopes/1/reservations",
+            Some("op-tok"),
+            Some(res_body),
+        )
+        .await;
+        assert_eq!(code, 201);
+
+        let (code, _) = http_call_with_token(
+            addr,
+            "PATCH",
+            "/api/settings",
+            Some("op-tok"),
+            Some(r#"{"mode":"disabled"}"#),
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        // Admin 可以改全局设置（200）
+        let (code, _) = http_call_with_token(
+            addr,
+            "PATCH",
+            "/api/settings",
+            Some("adm-tok"),
+            Some(r#"{"mode":"disabled"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        // /api/audit 完整记录了上述 4 次写操作（含 2 次 403 与 2 次成功）
+        let (code, audit_body) =
+            http_call_with_token(addr, "GET", "/api/audit?limit=10", Some("ro-tok"), None).await;
+        assert_eq!(code, 200);
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&audit_body).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0]["role"], "admin");
+        assert_eq!(entries[0]["status"], 200);
+        assert_eq!(entries[1]["role"], "operator");
+        assert_eq!(entries[1]["status"], 403);
+        assert_eq!(entries[2]["role"], "operator");
+        assert_eq!(entries[2]["status"], 201);
+        assert_eq!(entries[3]["role"], "viewer");
+        assert_eq!(entries[3]["status"], 403);
+
+        server.abort();
     }
 }

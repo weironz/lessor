@@ -78,6 +78,16 @@ export const getLogs = ({ mac, scopeId, limit } = {}) => {
   return json(`/api/logs${suffix}`)
 }
 
+export const getAudit = ({ role, method, path, limit } = {}) => {
+  const query = new URLSearchParams()
+  if (role) query.set('role', role)
+  if (method) query.set('method', method)
+  if (path) query.set('path', path)
+  if (limit !== undefined && limit !== null) query.set('limit', limit)
+  const suffix = query.size ? `?${query}` : ''
+  return json(`/api/audit${suffix}`)
+}
+
 export const revokeLease = (scopeId, ip) =>
   json(`/api/leases/${scopeId}/${ip}`, { method: 'DELETE' })
 
@@ -147,7 +157,9 @@ export function connectEvents({ onEvent, onStatus }) {
   const open = () => {
     if (closed) return
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    ws = new WebSocket(`${proto}//${location.host}/api/events`)
+    const tok = getAuthToken()
+    const qs = tok ? `?token=${encodeURIComponent(tok)}` : ''
+    ws = new WebSocket(`${proto}//${location.host}/api/events${qs}`)
 
     ws.onopen = () => onStatus('online')
     ws.onmessage = (e) => {

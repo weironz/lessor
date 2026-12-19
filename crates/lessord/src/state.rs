@@ -474,9 +474,10 @@ pub struct AppState {
     pub started_instant: tokio::time::Instant,
     /// 串行化配置修改与持久化，允许磁盘 fsync 在释放 `inner` 锁之后进行，不阻塞 DHCP 握手。
     config_edit_lock: Arc<tokio::sync::Mutex<()>>,
-    /// 管理接口令牌。`None` 表示未启用鉴权 —— 只在默认的
-    /// 仅监听 127.0.0.1 场景下可接受。
-    token: Option<Arc<str>>,
+    /// 管理接口三级访问令牌（向后兼容单 `--token`）。
+    auth: crate::audit::AuthConfig,
+    /// 管理写操作审计日志（内存环形缓冲 + 可选 JSONL 落盘）。
+    audit: crate::audit::AuditLog,
     /// 运行时新增监听器的请求出口。界面上建完作用域后，得真的有人在
     /// 那块网卡上收包，否则作用域建了也是摆设。
     new_listener: Option<tokio::sync::mpsc::UnboundedSender<Listener>>,
@@ -577,30 +578,60 @@ pub struct ScopeStatus {
 }
 
 impl AppState {
-    /// 设置管理接口令牌。给了就强制校验写操作。
+    /// 设置管理接口令牌（管理员级别，向后兼容）。给了就强制校验写操作。
+    #[cfg(test)]
     #[must_use]
     pub fn with_token(mut self, token: Option<String>) -> Self {
-        self.token = token.map(Into::into);
+        self.auth = crate::audit::AuthConfig::new(token, None, None);
         self
     }
 
-    /// 写操作是否放行。没配令牌时一律放行（默认只听环回口）。
-    pub fn authorize(&self, presented: Option<&str>) -> bool {
-        match &self.token {
-            None => true,
-            // 比较长度相同的字节，避免因提前返回泄露长度信息
-            Some(t) => presented.is_some_and(|p| {
-                p.len() == t.len()
-                    && p.bytes()
-                        .zip(t.bytes())
-                        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                        == 0
-            }),
-        }
+    /// 配置三级 RBAC 访问令牌（admin / operator / viewer）。
+    #[must_use]
+    pub fn with_auth(mut self, auth: crate::audit::AuthConfig) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// 配置管理审计日志存储。
+    #[must_use]
+    pub fn with_audit_log(mut self, audit: crate::audit::AuditLog) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    pub fn check_auth(
+        &self,
+        presented: Option<&str>,
+        required: crate::audit::Role,
+    ) -> Result<crate::audit::Role, crate::audit::AuthError> {
+        self.auth.check(presented, required)
     }
 
     pub fn auth_enabled(&self) -> bool {
-        self.token.is_some()
+        self.auth.auth_enabled()
+    }
+
+    pub fn read_auth_required(&self) -> bool {
+        self.auth.read_auth_required()
+    }
+
+    pub fn effective_role(&self, presented: Option<&str>) -> Option<crate::audit::Role> {
+        self.auth.effective_role(presented)
+    }
+
+    pub fn record_audit(&self, entry: crate::audit::AuditEntry) {
+        self.audit.record(entry);
+    }
+
+    pub fn audit_entries(
+        &self,
+        role: Option<&str>,
+        method: Option<&str>,
+        path_prefix: Option<&str>,
+        limit: Option<usize>,
+    ) -> Vec<crate::audit::AuditEntry> {
+        self.audit.query(role, method, path_prefix, limit)
     }
 
     /// 只看不答。
@@ -664,7 +695,8 @@ impl AppState {
             started_at: now(),
             started_instant: tokio::time::Instant::now(),
             config_edit_lock: Arc::new(tokio::sync::Mutex::new(())),
-            token: None,
+            auth: crate::audit::AuthConfig::default(),
+            audit: crate::audit::AuditLog::memory(),
             new_listener: None,
             config_path: None,
             discovery_path: None,
