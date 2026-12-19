@@ -10,7 +10,7 @@
 //!   因此无论调用方在同步测试还是 `#[tokio::main]` 异步上下文内调用 `LeaseStore`
 //!   都不会发生嵌套 runtime panic。
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -40,6 +40,20 @@ CREATE TABLE IF NOT EXISTS leases (
 );
 CREATE INDEX IF NOT EXISTS leases_by_client ON leases (scope_id, client);
 CREATE INDEX IF NOT EXISTS leases_by_mac    ON leases (scope_id, mac);
+CREATE TABLE IF NOT EXISTS leases6 (
+    scope_id     BIGINT NOT NULL,
+    ip           TEXT   NOT NULL,
+    prefix_len   SMALLINT NOT NULL DEFAULT 128,
+    duid         TEXT   NOT NULL,
+    iaid         BIGINT NOT NULL,
+    state        TEXT   NOT NULL,
+    expires_at   BIGINT NOT NULL,
+    hostname     TEXT,
+    created_at   BIGINT NOT NULL,
+    last_seen    BIGINT NOT NULL,
+    PRIMARY KEY (scope_id, ip)
+);
+CREATE INDEX IF NOT EXISTS leases6_by_client ON leases6 (scope_id, duid, iaid);
 CREATE TABLE IF NOT EXISTS lessor_write_probe (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
     value INTEGER NOT NULL
@@ -93,6 +107,43 @@ enum PgCommand {
     },
     CheckWritable {
         reply: mpsc::Sender<bool>,
+    },
+    Get6ByIp {
+        scope: ScopeId,
+        ip: Ipv6Addr,
+        reply: mpsc::Sender<Result<Option<lessor_core::dhcp6::Lease6>, StoreError>>,
+    },
+    Get6ByClient {
+        scope: ScopeId,
+        duid: lessor_core::dhcp6::Duid,
+        iaid: u32,
+        reply: mpsc::Sender<Result<Option<lessor_core::dhcp6::Lease6>, StoreError>>,
+    },
+    Claim6 {
+        lease: lessor_core::dhcp6::Lease6,
+        now: UnixTime,
+        reply: mpsc::Sender<Result<bool, StoreError>>,
+    },
+    Remove6 {
+        scope: ScopeId,
+        ip: Ipv6Addr,
+        reply: mpsc::Sender<Result<Option<lessor_core::dhcp6::Lease6>, StoreError>>,
+    },
+    All6 {
+        reply: mpsc::Sender<Result<Vec<lessor_core::dhcp6::Lease6>, StoreError>>,
+    },
+    Reap6 {
+        now: UnixTime,
+        reply: mpsc::Sender<Result<usize, StoreError>>,
+    },
+    ClearScope6 {
+        scope: ScopeId,
+        reply: mpsc::Sender<Result<usize, StoreError>>,
+    },
+    UsedIn6 {
+        scope: ScopeId,
+        now: UnixTime,
+        reply: mpsc::Sender<Result<u64, StoreError>>,
     },
 }
 
@@ -411,6 +462,95 @@ async fn worker_loop(
                     client = None;
                 }
                 let _ = reply.send(ok);
+            }
+            PgCommand::Get6ByIp { scope, ip, reply } => {
+                let res = match ensure_client(&dsn, &mut client).await {
+                    Ok(c) => pg_get6_by_ip(c, scope, ip).await,
+                    Err(e) => Err(e),
+                };
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
+            }
+            PgCommand::Get6ByClient {
+                scope,
+                duid,
+                iaid,
+                reply,
+            } => {
+                let res = match ensure_client(&dsn, &mut client).await {
+                    Ok(c) => pg_get6_by_client(c, scope, &duid, iaid).await,
+                    Err(e) => Err(e),
+                };
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
+            }
+            PgCommand::Claim6 { lease, now, reply } => {
+                let res = match ensure_client(&dsn, &mut client).await {
+                    Ok(c) => pg_claim6(c, &lease, now).await,
+                    Err(e) => Err(e),
+                };
+                write_failed.store(res.is_err(), Ordering::Relaxed);
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
+            }
+            PgCommand::Remove6 { scope, ip, reply } => {
+                let res = match ensure_client(&dsn, &mut client).await {
+                    Ok(c) => pg_remove6(c, scope, ip).await,
+                    Err(e) => Err(e),
+                };
+                write_failed.store(res.is_err(), Ordering::Relaxed);
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
+            }
+            PgCommand::All6 { reply } => {
+                let res = match ensure_client(&dsn, &mut client).await {
+                    Ok(c) => pg_all6(c).await,
+                    Err(e) => Err(e),
+                };
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
+            }
+            PgCommand::Reap6 { now, reply } => {
+                let res = match ensure_client(&dsn, &mut client).await {
+                    Ok(c) => pg_reap6(c, now).await,
+                    Err(e) => Err(e),
+                };
+                write_failed.store(res.is_err(), Ordering::Relaxed);
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
+            }
+            PgCommand::ClearScope6 { scope, reply } => {
+                let res = match ensure_client(&dsn, &mut client).await {
+                    Ok(c) => pg_clear_scope6(c, scope).await,
+                    Err(e) => Err(e),
+                };
+                write_failed.store(res.is_err(), Ordering::Relaxed);
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
+            }
+            PgCommand::UsedIn6 { scope, now, reply } => {
+                let res = match ensure_client(&dsn, &mut client).await {
+                    Ok(c) => pg_used_in6(c, scope, now).await,
+                    Err(e) => Err(e),
+                };
+                if res.is_err() && client.as_ref().is_some_and(|c| c.is_closed()) {
+                    client = None;
+                }
+                let _ = reply.send(res);
             }
         }
     }
@@ -948,6 +1088,288 @@ impl LeaseStore for PostgresStore {
 
     fn clear_scope(&mut self, scope: ScopeId) -> usize {
         self.send_cmd(|reply| PgCommand::ClearScope { scope, reply })
+            .and_then(Result::ok)
+            .unwrap_or(0)
+    }
+}
+
+fn row_to_lease6(row: &Row) -> lessor_core::dhcp6::Lease6 {
+    let scope_id: i64 = row.get("scope_id");
+    let ip: String = row.get("ip");
+    let prefix_len: i16 = row.get("prefix_len");
+    let duid_s: String = row.get("duid");
+    let iaid: i64 = row.get("iaid");
+    let state: String = row.get("state");
+    let expires_at: i64 = row.get("expires_at");
+    let hostname: Option<String> = row.get("hostname");
+    let created_at: i64 = row.get("created_at");
+    let last_seen: i64 = row.get("last_seen");
+    lessor_core::dhcp6::Lease6 {
+        ip: ip.parse().unwrap_or(Ipv6Addr::UNSPECIFIED),
+        prefix_len: prefix_len as u8,
+        duid: duid_s
+            .parse()
+            .unwrap_or_else(|_| lessor_core::dhcp6::Duid(duid_s.into_bytes())),
+        iaid: iaid as u32,
+        scope_id: ScopeId(scope_id as u32),
+        state: parse_state(&state),
+        expires_at: expires_at as UnixTime,
+        hostname,
+        created_at: created_at as UnixTime,
+        last_seen: last_seen as UnixTime,
+    }
+}
+
+async fn pg_get6_by_ip(
+    client: &Client,
+    scope: ScopeId,
+    ip: Ipv6Addr,
+) -> Result<Option<lessor_core::dhcp6::Lease6>, StoreError> {
+    let row = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.query_opt(
+            "SELECT scope_id, ip, prefix_len, duid, iaid, state, expires_at, hostname, created_at, last_seen
+             FROM leases6 WHERE scope_id = $1 AND ip = $2",
+            &[&(i64::from(scope.0)), &ip.to_string()],
+        ),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    Ok(row.as_ref().map(row_to_lease6))
+}
+
+async fn pg_get6_by_client(
+    client: &Client,
+    scope: ScopeId,
+    duid: &lessor_core::dhcp6::Duid,
+    iaid: u32,
+) -> Result<Option<lessor_core::dhcp6::Lease6>, StoreError> {
+    let row = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.query_opt(
+            "SELECT scope_id, ip, prefix_len, duid, iaid, state, expires_at, hostname, created_at, last_seen
+             FROM leases6 WHERE scope_id = $1 AND duid = $2 AND iaid = $3
+             ORDER BY (state != 'declined') DESC, last_seen DESC, ip ASC LIMIT 1",
+            &[&(i64::from(scope.0)), &duid.to_string(), &(i64::from(iaid))],
+        ),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    Ok(row.as_ref().map(row_to_lease6))
+}
+
+async fn pg_claim6(
+    client: &Client,
+    lease: &lessor_core::dhcp6::Lease6,
+    now: UnixTime,
+) -> Result<bool, StoreError> {
+    let scope_id = i64::from(lease.scope_id.0);
+    let ip_str = lease.ip.to_string();
+    let pfx_len = i16::from(lease.prefix_len);
+    let duid = lease.duid.to_string();
+    let iaid = i64::from(lease.iaid);
+    let state = state_text(lease.state);
+    let expires_at = lease.expires_at as i64;
+    let created_at = lease.created_at as i64;
+    let last_seen = lease.last_seen as i64;
+    let now_i64 = now as i64;
+
+    let changed = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.execute(
+            "INSERT INTO leases6
+                 (scope_id, ip, prefix_len, duid, iaid, state, expires_at, hostname, created_at, last_seen)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (scope_id, ip) DO UPDATE SET
+                 prefix_len = EXCLUDED.prefix_len,
+                 duid = EXCLUDED.duid,
+                 iaid = EXCLUDED.iaid,
+                 state = EXCLUDED.state,
+                 expires_at = EXCLUDED.expires_at,
+                 hostname = EXCLUDED.hostname,
+                 created_at = EXCLUDED.created_at,
+                 last_seen = EXCLUDED.last_seen
+             WHERE leases6.expires_at <= $11
+                OR leases6.state = 'free'
+                OR (leases6.state != 'declined'
+                    AND leases6.duid = EXCLUDED.duid
+                    AND leases6.iaid = EXCLUDED.iaid
+                    AND NOT (leases6.state = 'bound' AND EXCLUDED.state = 'offered'))",
+            &[
+                &scope_id,
+                &ip_str,
+                &pfx_len,
+                &duid,
+                &iaid,
+                &state,
+                &expires_at,
+                &lease.hostname,
+                &created_at,
+                &last_seen,
+                &now_i64,
+            ],
+        ),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    if changed > 0 {
+        return Ok(true);
+    }
+    if lease.state == LeaseState::Offered {
+        let row = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            client.query_one(
+                "SELECT EXISTS(SELECT 1 FROM leases6 WHERE scope_id = $1 AND ip = $2
+                     AND state = 'bound' AND expires_at > $3 AND duid = $4 AND iaid = $5)",
+                &[&scope_id, &ip_str, &now_i64, &duid, &iaid],
+            ),
+        )
+        .await
+        .map_err(|_| StoreError)?
+        .map_err(|_| StoreError)?;
+        return Ok(row.get::<_, bool>(0));
+    }
+    Ok(false)
+}
+
+async fn pg_remove6(
+    client: &Client,
+    scope: ScopeId,
+    ip: Ipv6Addr,
+) -> Result<Option<lessor_core::dhcp6::Lease6>, StoreError> {
+    let row = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.query_opt(
+            "DELETE FROM leases6 WHERE scope_id = $1 AND ip = $2
+             RETURNING scope_id, ip, prefix_len, duid, iaid, state, expires_at, hostname, created_at, last_seen",
+            &[&(i64::from(scope.0)), &ip.to_string()],
+        ),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    Ok(row.as_ref().map(row_to_lease6))
+}
+
+async fn pg_all6(client: &Client) -> Result<Vec<lessor_core::dhcp6::Lease6>, StoreError> {
+    let rows = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.query(
+            "SELECT scope_id, ip, prefix_len, duid, iaid, state, expires_at, hostname, created_at, last_seen
+             FROM leases6",
+            &[],
+        ),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    let mut list: Vec<lessor_core::dhcp6::Lease6> = rows.iter().map(row_to_lease6).collect();
+    list.sort_by_key(|l| (l.scope_id, l.ip));
+    Ok(list)
+}
+
+async fn pg_reap6(client: &Client, now: UnixTime) -> Result<usize, StoreError> {
+    let n = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.execute(
+            "DELETE FROM leases6 WHERE expires_at <= $1",
+            &[&(now as i64)],
+        ),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    Ok(n as usize)
+}
+
+async fn pg_clear_scope6(client: &Client, scope: ScopeId) -> Result<usize, StoreError> {
+    let n = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.execute(
+            "DELETE FROM leases6 WHERE scope_id = $1",
+            &[&(i64::from(scope.0))],
+        ),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    Ok(n as usize)
+}
+
+async fn pg_used_in6(client: &Client, scope: ScopeId, now: UnixTime) -> Result<u64, StoreError> {
+    let row = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.query_one(
+            "SELECT COUNT(*) FROM leases6
+             WHERE scope_id = $1 AND expires_at > $2 AND state IN ('offered', 'bound')",
+            &[&(i64::from(scope.0)), &(now as i64)],
+        ),
+    )
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(|_| StoreError)?;
+    Ok(row.get::<_, i64>(0) as u64)
+}
+
+impl lessor_core::dhcp6::LeaseStore6 for PostgresStore {
+    fn get_by_ip(&self, scope: ScopeId, ip: Ipv6Addr) -> Option<lessor_core::dhcp6::Lease6> {
+        self.send_cmd(|reply| PgCommand::Get6ByIp { scope, ip, reply })
+            .and_then(Result::ok)
+            .flatten()
+    }
+
+    fn get_by_client(
+        &self,
+        scope: ScopeId,
+        duid: &lessor_core::dhcp6::Duid,
+        iaid: u32,
+    ) -> Option<lessor_core::dhcp6::Lease6> {
+        let duid = duid.clone();
+        self.send_cmd(|reply| PgCommand::Get6ByClient {
+            scope,
+            duid,
+            iaid,
+            reply,
+        })
+        .and_then(Result::ok)
+        .flatten()
+    }
+
+    fn claim(&mut self, lease: lessor_core::dhcp6::Lease6, now: UnixTime) -> bool {
+        self.send_cmd(|reply| PgCommand::Claim6 { lease, now, reply })
+            .and_then(Result::ok)
+            .unwrap_or(false)
+    }
+
+    fn remove(&mut self, scope: ScopeId, ip: Ipv6Addr) -> Option<lessor_core::dhcp6::Lease6> {
+        self.send_cmd(|reply| PgCommand::Remove6 { scope, ip, reply })
+            .and_then(Result::ok)
+            .flatten()
+    }
+
+    fn all(&self) -> Vec<lessor_core::dhcp6::Lease6> {
+        self.send_cmd(|reply| PgCommand::All6 { reply })
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    }
+
+    fn reap(&mut self, now: UnixTime) -> usize {
+        self.send_cmd(|reply| PgCommand::Reap6 { now, reply })
+            .and_then(Result::ok)
+            .unwrap_or(0)
+    }
+
+    fn clear_scope(&mut self, scope: ScopeId) -> usize {
+        self.send_cmd(|reply| PgCommand::ClearScope6 { scope, reply })
+            .and_then(Result::ok)
+            .unwrap_or(0)
+    }
+
+    fn used_in(&self, scope: ScopeId, now: UnixTime) -> u64 {
+        self.send_cmd(|reply| PgCommand::UsedIn6 { scope, now, reply })
             .and_then(Result::ok)
             .unwrap_or(0)
     }

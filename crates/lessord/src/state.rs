@@ -324,6 +324,93 @@ impl Store {
     }
 }
 
+/// DHCPv6 租约存储后端：与 IPv4 共享 SQLite / PostgreSQL 实例，内存模式下用独立表。
+pub enum Store6 {
+    Memory(lessor_core::dhcp6::MemoryStore6),
+    Sqlite(crate::sqlite::SqliteStore),
+    Postgres(crate::postgres::PostgresStore),
+}
+
+impl lessor_core::dhcp6::LeaseStore6 for Store6 {
+    fn get_by_ip(
+        &self,
+        scope: ScopeId,
+        ip: std::net::Ipv6Addr,
+    ) -> Option<lessor_core::dhcp6::Lease6> {
+        use lessor_core::dhcp6::LeaseStore6;
+        match self {
+            Self::Memory(s) => LeaseStore6::get_by_ip(s, scope, ip),
+            Self::Sqlite(s) => LeaseStore6::get_by_ip(s, scope, ip),
+            Self::Postgres(s) => LeaseStore6::get_by_ip(s, scope, ip),
+        }
+    }
+    fn get_by_client(
+        &self,
+        scope: ScopeId,
+        duid: &lessor_core::dhcp6::Duid,
+        iaid: u32,
+    ) -> Option<lessor_core::dhcp6::Lease6> {
+        use lessor_core::dhcp6::LeaseStore6;
+        match self {
+            Self::Memory(s) => LeaseStore6::get_by_client(s, scope, duid, iaid),
+            Self::Sqlite(s) => LeaseStore6::get_by_client(s, scope, duid, iaid),
+            Self::Postgres(s) => LeaseStore6::get_by_client(s, scope, duid, iaid),
+        }
+    }
+    fn claim(&mut self, lease: lessor_core::dhcp6::Lease6, now: UnixTime) -> bool {
+        use lessor_core::dhcp6::LeaseStore6;
+        match self {
+            Self::Memory(s) => LeaseStore6::claim(s, lease, now),
+            Self::Sqlite(s) => LeaseStore6::claim(s, lease, now),
+            Self::Postgres(s) => LeaseStore6::claim(s, lease, now),
+        }
+    }
+    fn remove(
+        &mut self,
+        scope: ScopeId,
+        ip: std::net::Ipv6Addr,
+    ) -> Option<lessor_core::dhcp6::Lease6> {
+        use lessor_core::dhcp6::LeaseStore6;
+        match self {
+            Self::Memory(s) => LeaseStore6::remove(s, scope, ip),
+            Self::Sqlite(s) => LeaseStore6::remove(s, scope, ip),
+            Self::Postgres(s) => LeaseStore6::remove(s, scope, ip),
+        }
+    }
+    fn all(&self) -> Vec<lessor_core::dhcp6::Lease6> {
+        use lessor_core::dhcp6::LeaseStore6;
+        match self {
+            Self::Memory(s) => LeaseStore6::all(s),
+            Self::Sqlite(s) => LeaseStore6::all(s),
+            Self::Postgres(s) => LeaseStore6::all(s),
+        }
+    }
+    fn reap(&mut self, now: UnixTime) -> usize {
+        use lessor_core::dhcp6::LeaseStore6;
+        match self {
+            Self::Memory(s) => LeaseStore6::reap(s, now),
+            Self::Sqlite(s) => LeaseStore6::reap(s, now),
+            Self::Postgres(s) => LeaseStore6::reap(s, now),
+        }
+    }
+    fn clear_scope(&mut self, scope: ScopeId) -> usize {
+        use lessor_core::dhcp6::LeaseStore6;
+        match self {
+            Self::Memory(s) => LeaseStore6::clear_scope(s, scope),
+            Self::Sqlite(s) => LeaseStore6::clear_scope(s, scope),
+            Self::Postgres(s) => LeaseStore6::clear_scope(s, scope),
+        }
+    }
+    fn used_in(&self, scope: ScopeId, now: UnixTime) -> u64 {
+        use lessor_core::dhcp6::LeaseStore6;
+        match self {
+            Self::Memory(s) => LeaseStore6::used_in(s, scope, now),
+            Self::Sqlite(s) => LeaseStore6::used_in(s, scope, now),
+            Self::Postgres(s) => LeaseStore6::used_in(s, scope, now),
+        }
+    }
+}
+
 struct Inner {
     server: ServerConfig,
     listeners: Vec<Listener>,
@@ -332,7 +419,7 @@ struct Inner {
     discovery_settings: DiscoverySettings,
     server6: lessor_core::dhcp6::ServerConfig6,
     listeners6: Vec<crate::config::Listener6>,
-    store6: lessor_core::dhcp6::MemoryStore6,
+    store6: Store6,
     ddns_cfg: Option<crate::ddns::DdnsConfig>,
 }
 
@@ -685,11 +772,16 @@ impl AppState {
         self.capture.as_deref()
     }
 
-    /// 换用 sqlite 存储。常驻形态走这条 —— 重启不丢租约。
+    /// 换用 sqlite / postgres 存储。IPv4 与 IPv6 租约自动共享同一持久化后端。
     #[must_use]
     pub fn with_store(self, store: Store) -> Self {
         // 构造期独占，不会有别的持有者
         if let Ok(mut g) = self.inner.try_write() {
+            g.store6 = match &store {
+                Store::Memory(_) => Store6::Memory(lessor_core::dhcp6::MemoryStore6::new()),
+                Store::Sqlite(db) => Store6::Sqlite(db.clone()),
+                Store::Postgres(db) => Store6::Postgres(db.clone()),
+            };
             g.store.store = store;
         }
         self
@@ -715,7 +807,7 @@ impl AppState {
                     cfg.scopes6,
                 ),
                 listeners6: cfg.listeners6,
-                store6: lessor_core::dhcp6::MemoryStore6::new(),
+                store6: Store6::Memory(lessor_core::dhcp6::MemoryStore6::new()),
                 ddns_cfg: cfg.ddns,
             })),
             events,
@@ -2602,6 +2694,7 @@ impl AppState {
 
     /// 清掉过期租约。返回清理条数。
     pub async fn reap(&self) -> usize {
+        use lessor_core::dhcp6::LeaseStore6;
         let (n, remaining) = {
             let mut g = self.inner.write().await;
             let t = now();
@@ -2632,11 +2725,11 @@ impl AppState {
 
     // ---------- DHCPv6 ----------
 
-    pub async fn handle_packet6(
+    pub async fn handle_packet6_wire(
         &self,
-        req: &dhcproto::v6::Message,
+        raw: &[u8],
         scope_hint: Option<ScopeId>,
-    ) -> lessor_core::dhcp6::Outcome6 {
+    ) -> lessor_core::dhcp6::WireOutcome6 {
         let at = now();
         self.record_packet_activity(at);
         let outcome = {
@@ -2644,27 +2737,23 @@ impl AppState {
             let Inner {
                 server6, store6, ..
             } = &mut *g;
-            lessor_core::dhcp6::handle6(
-                server6,
-                store6,
-                req,
-                lessor_core::dhcp6::RecvCtx6 {
-                    now: at,
-                    scope_hint,
-                },
-            )
+            lessor_core::dhcp6::handle6_wire(server6, store6, raw, at, scope_hint)
         };
-        if let lessor_core::dhcp6::Outcome6::Reply(ref r) = outcome {
+        if let lessor_core::dhcp6::WireOutcome6::Reply { ref reply, .. } = outcome {
             if !self.observe
                 && let Some(ddns) = &self.ddns
             {
-                if r.acked
-                    && let (Some(ip), Some(host)) = (r.assigned_ip, r.hostname.clone())
+                if reply.acked
+                    && let (Some(ip), Some(host)) = (reply.assigned_ip, reply.hostname.clone())
                 {
-                    ddns.enqueue_upsert(r.scope_id, host, std::net::IpAddr::V6(ip));
+                    ddns.enqueue_upsert(reply.scope_id, host, std::net::IpAddr::V6(ip));
                 }
-                for ip in &r.released {
-                    ddns.enqueue_delete(r.scope_id, r.hostname.clone(), std::net::IpAddr::V6(*ip));
+                for ip in &reply.released {
+                    ddns.enqueue_delete(
+                        reply.scope_id,
+                        reply.hostname.clone(),
+                        std::net::IpAddr::V6(*ip),
+                    );
                 }
             }
             self.emit(Event::LeasesChanged);
@@ -2673,6 +2762,7 @@ impl AppState {
     }
 
     pub async fn scopes6(&self) -> Vec<Scope6Status> {
+        use lessor_core::dhcp6::LeaseStore6;
         let g = self.inner.read().await;
         let t = now();
         g.server6
@@ -2686,6 +2776,7 @@ impl AppState {
     }
 
     pub async fn leases6(&self) -> Vec<lessor_core::dhcp6::Lease6> {
+        use lessor_core::dhcp6::LeaseStore6;
         self.inner.read().await.store6.all()
     }
 
@@ -2727,6 +2818,7 @@ impl AppState {
         }
         self.persist_config(&next).await?;
         let dropped = {
+            use lessor_core::dhcp6::LeaseStore6;
             let mut g = self.inner.write().await;
             Self::publish_config(&mut g, next);
             g.store6.clear_scope(id)

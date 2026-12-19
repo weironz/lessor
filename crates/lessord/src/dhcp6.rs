@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use lessor_core::ScopeId;
-use lessor_core::dhcp6::{Outcome6, decode6, encode6};
+use lessor_core::dhcp6::WireOutcome6;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::state::AppState;
 
@@ -99,34 +99,30 @@ pub async fn serve_on(
                 continue;
             }
         };
-        let req = match decode6(&buf[..len]) {
-            Ok(m) => m,
-            Err(error) => {
-                debug!(%peer, %error, "收到无法解码的 DHCPv6 报文，已忽略");
-                continue;
-            }
-        };
-        let outcome = state.handle_packet6(&req, scope_hint).await;
+        let outcome = state.handle_packet6_wire(&buf[..len], scope_hint).await;
         if state.observing() {
             continue;
         }
-        if let Outcome6::Reply(reply) = outcome {
-            match encode6(&reply.msg) {
-                Ok(wire) => {
-                    let dest = match peer {
-                        SocketAddr::V6(mut v6) => {
-                            if ports.client != 0 {
-                                v6.set_port(ports.client);
-                            }
-                            SocketAddr::V6(v6)
+        if let WireOutcome6::Reply {
+            bytes, is_relayed, ..
+        } = outcome
+        {
+            let dest = match peer {
+                SocketAddr::V6(mut v6) => {
+                    if is_relayed {
+                        // RFC 8415 §19：Relay-Repl 发回中继服务器端口（测试模式 ports.client==0 时原路回复）
+                        if ports.client != 0 {
+                            v6.set_port(ports.server);
                         }
-                        other => other,
-                    };
-                    if let Err(error) = sock.send_to(&wire, dest).await {
-                        warn!(%dest, %error, "DHCPv6 发包失败");
+                    } else if ports.client != 0 {
+                        v6.set_port(ports.client);
                     }
+                    SocketAddr::V6(v6)
                 }
-                Err(error) => warn!(%error, "DHCPv6 应答编码失败"),
+                other => other,
+            };
+            if let Err(error) = sock.send_to(&bytes, dest).await {
+                warn!(%dest, %error, "DHCPv6 发包失败");
             }
         }
     }
@@ -136,7 +132,7 @@ pub async fn serve_on(
 mod tests {
     use super::*;
     use dhcproto::v6::{DhcpOption, DhcpOptions, IANA, Message, MessageType, OptionCode};
-    use lessor_core::dhcp6::{Range6, Scope6};
+    use lessor_core::dhcp6::{Range6, Scope6, decode6, encode6};
 
     #[tokio::test]
     async fn dhcp6_udp_solicit_rapid_commit_and_information_request_roundtrip() {

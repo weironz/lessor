@@ -825,6 +825,9 @@ struct NewScope6 {
     valid_secs: Option<u32>,
     #[serde(default)]
     stateless_only: bool,
+    pd_prefix: Option<std::net::Ipv6Addr>,
+    pd_prefix_len: Option<u8>,
+    pd_delegated_len: Option<u8>,
 }
 
 async fn get_scopes6(State(st): State<AppState>) -> Json<Vec<crate::state::Scope6Status>> {
@@ -849,6 +852,9 @@ async fn post_scope6(State(st): State<AppState>, Json(req): Json<NewScope6>) -> 
         scope.valid_secs = v;
     }
     scope.stateless_only = req.stateless_only;
+    scope.pd_prefix = req.pd_prefix;
+    scope.pd_prefix_len = req.pd_prefix_len;
+    scope.pd_delegated_len = req.pd_delegated_len;
     match st.add_scope6(scope).await {
         Ok(id) => (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response(),
         Err(error) => config_change_error(error),

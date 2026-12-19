@@ -6,7 +6,7 @@
 //! 那正是 v1.0 多实例共享 PostgreSQL 的地基。读路径靠 sqlite 自己的页缓存，
 //! 现场几十到几千条租约的规模，这点开销无所谓；把正确性换性能不划算。
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -66,6 +66,21 @@ impl SqliteStore {
              -- 按客户端反查要走索引，否则每次分配都全表扫
              CREATE INDEX IF NOT EXISTS leases_by_client
                  ON leases (scope_id, client);
+             CREATE TABLE IF NOT EXISTS leases6 (
+                 scope_id     INTEGER NOT NULL,
+                 ip           TEXT    NOT NULL,
+                 prefix_len   INTEGER NOT NULL DEFAULT 128,
+                 duid         TEXT    NOT NULL,
+                 iaid         INTEGER NOT NULL,
+                 state        TEXT    NOT NULL,
+                 expires_at   INTEGER NOT NULL,
+                 hostname     TEXT,
+                 created_at   INTEGER NOT NULL,
+                 last_seen    INTEGER NOT NULL,
+                 PRIMARY KEY (scope_id, ip)
+             );
+             CREATE INDEX IF NOT EXISTS leases6_by_client
+                 ON leases6 (scope_id, duid, iaid);
              CREATE TABLE IF NOT EXISTS lessor_write_probe (
                  id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL
              );",
@@ -531,6 +546,168 @@ impl SqliteStore {
             )
             .unwrap_or(0) as u64
     }
+
+    fn row_to_lease6(row: &rusqlite::Row<'_>) -> rusqlite::Result<lessor_core::dhcp6::Lease6> {
+        let ip: String = row.get("ip")?;
+        let duid_s: String = row.get("duid")?;
+        let state: String = row.get("state")?;
+        Ok(lessor_core::dhcp6::Lease6 {
+            ip: ip.parse().unwrap_or(Ipv6Addr::UNSPECIFIED),
+            prefix_len: row.get::<_, i64>("prefix_len")? as u8,
+            duid: duid_s
+                .parse()
+                .unwrap_or_else(|_| lessor_core::dhcp6::Duid(duid_s.into_bytes())),
+            iaid: row.get::<_, i64>("iaid")? as u32,
+            scope_id: ScopeId(row.get::<_, i64>("scope_id")? as u32),
+            state: parse_state(&state),
+            expires_at: row.get::<_, i64>("expires_at")? as UnixTime,
+            hostname: row.get("hostname")?,
+            created_at: row.get::<_, i64>("created_at")? as UnixTime,
+            last_seen: row.get::<_, i64>("last_seen")? as UnixTime,
+        })
+    }
+}
+
+impl lessor_core::dhcp6::LeaseStore6 for SqliteStore {
+    fn get_by_ip(&self, scope: ScopeId, ip: Ipv6Addr) -> Option<lessor_core::dhcp6::Lease6> {
+        self.lock()
+            .query_row(
+                "SELECT * FROM leases6 WHERE scope_id = ?1 AND ip = ?2",
+                params![scope.0 as i64, ip.to_string()],
+                Self::row_to_lease6,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn get_by_client(
+        &self,
+        scope: ScopeId,
+        duid: &lessor_core::dhcp6::Duid,
+        iaid: u32,
+    ) -> Option<lessor_core::dhcp6::Lease6> {
+        self.lock()
+            .query_row(
+                "SELECT * FROM leases6 WHERE scope_id = ?1 AND duid = ?2 AND iaid = ?3
+                 ORDER BY state != 'declined' DESC, last_seen DESC, rowid DESC LIMIT 1",
+                params![scope.0 as i64, duid.to_string(), i64::from(iaid)],
+                Self::row_to_lease6,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn claim(&mut self, lease: lessor_core::dhcp6::Lease6, now: UnixTime) -> bool {
+        let conn = self.lock();
+        let changed = conn
+            .execute(
+                "INSERT INTO leases6
+                     (scope_id, ip, prefix_len, duid, iaid, state, expires_at, hostname, created_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (scope_id, ip) DO UPDATE SET
+                     prefix_len = excluded.prefix_len,
+                     duid = excluded.duid,
+                     iaid = excluded.iaid,
+                     state = excluded.state,
+                     expires_at = excluded.expires_at,
+                     hostname = excluded.hostname,
+                     created_at = excluded.created_at,
+                     last_seen = excluded.last_seen
+                 WHERE leases6.expires_at <= ?11
+                    OR leases6.state = 'free'
+                    OR (leases6.state != 'declined'
+                        AND leases6.duid = excluded.duid
+                        AND leases6.iaid = excluded.iaid
+                        AND NOT (leases6.state = 'bound' AND excluded.state = 'offered'))",
+                params![
+                    lease.scope_id.0 as i64,
+                    lease.ip.to_string(),
+                    i64::from(lease.prefix_len),
+                    lease.duid.to_string(),
+                    i64::from(lease.iaid),
+                    state_text(lease.state),
+                    lease.expires_at as i64,
+                    lease.hostname,
+                    lease.created_at as i64,
+                    lease.last_seen as i64,
+                    now as i64,
+                ],
+            )
+            .unwrap_or(0);
+        if changed > 0 {
+            return true;
+        }
+        if lease.state == LeaseState::Offered {
+            return conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM leases6 WHERE scope_id = ?1 AND ip = ?2
+                         AND state = 'bound' AND expires_at > ?3 AND duid = ?4 AND iaid = ?5)",
+                    params![
+                        lease.scope_id.0 as i64,
+                        lease.ip.to_string(),
+                        now as i64,
+                        lease.duid.to_string(),
+                        i64::from(lease.iaid),
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+        }
+        false
+    }
+
+    fn remove(&mut self, scope: ScopeId, ip: Ipv6Addr) -> Option<lessor_core::dhcp6::Lease6> {
+        let existed = lessor_core::dhcp6::LeaseStore6::get_by_ip(self, scope, ip)?;
+        let _ = self.lock().execute(
+            "DELETE FROM leases6 WHERE scope_id = ?1 AND ip = ?2",
+            params![scope.0 as i64, ip.to_string()],
+        );
+        Some(existed)
+    }
+
+    fn all(&self) -> Vec<lessor_core::dhcp6::Lease6> {
+        let conn = self.lock();
+        let Ok(mut stmt) = conn.prepare("SELECT * FROM leases6") else {
+            return Vec::new();
+        };
+        let mut list: Vec<lessor_core::dhcp6::Lease6> = stmt
+            .query_map([], Self::row_to_lease6)
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        list.sort_by_key(|l| (l.scope_id, l.ip));
+        list
+    }
+
+    fn reap(&mut self, now: UnixTime) -> usize {
+        self.lock()
+            .execute(
+                "DELETE FROM leases6 WHERE expires_at <= ?1",
+                params![now as i64],
+            )
+            .unwrap_or(0)
+    }
+
+    fn clear_scope(&mut self, scope: ScopeId) -> usize {
+        self.lock()
+            .execute(
+                "DELETE FROM leases6 WHERE scope_id = ?1",
+                params![scope.0 as i64],
+            )
+            .unwrap_or(0)
+    }
+
+    fn used_in(&self, scope: ScopeId, now: UnixTime) -> u64 {
+        self.lock()
+            .query_row(
+                "SELECT COUNT(*) FROM leases6
+                 WHERE scope_id = ?1 AND expires_at > ?2 AND state IN ('offered', 'bound')",
+                params![scope.0 as i64, now as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64
+    }
 }
 
 #[cfg(test)]
@@ -624,5 +801,46 @@ mod readiness_tests {
             loaded.mac,
             Some(MacAddr([0x9c, 0x6b, 0x00, 0xb5, 0xfe, 0x9b]))
         );
+    }
+
+    #[test]
+    fn dhcp6_ia_na_and_ia_pd_leases_persist_in_sqlite() {
+        use lessor_core::dhcp6::{Duid, Lease6, LeaseStore6};
+        let mut db = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let duid: Duid = "00030001aabbccddeeff".parse().unwrap();
+        let l_na = Lease6 {
+            ip: "2001:db8:1::10".parse().unwrap(),
+            prefix_len: 128,
+            duid: duid.clone(),
+            iaid: 1,
+            scope_id: ScopeId(1),
+            state: LeaseState::Bound,
+            expires_at: 5000,
+            hostname: Some("v6-node".into()),
+            created_at: 1000,
+            last_seen: 1000,
+        };
+        let l_pd = Lease6 {
+            ip: "2001:db8:200::".parse().unwrap(),
+            prefix_len: 56,
+            duid: duid.clone(),
+            iaid: 2,
+            scope_id: ScopeId(1),
+            state: LeaseState::Bound,
+            expires_at: 5000,
+            hostname: None,
+            created_at: 1000,
+            last_seen: 1000,
+        };
+        assert!(LeaseStore6::claim(&mut db, l_na.clone(), 1000));
+        assert!(LeaseStore6::claim(&mut db, l_pd.clone(), 1000));
+        assert_eq!(LeaseStore6::used_in(&db, ScopeId(1), 1000), 2);
+        assert_eq!(LeaseStore6::get_by_ip(&db, ScopeId(1), l_na.ip), Some(l_na));
+        assert_eq!(
+            LeaseStore6::get_by_client(&db, ScopeId(1), &duid, 2),
+            Some(l_pd)
+        );
+        assert_eq!(LeaseStore6::reap(&mut db, 5000), 2);
+        assert!(LeaseStore6::all(&db).is_empty());
     }
 }
