@@ -161,6 +161,8 @@ pub struct Config {
     pub scopes6: Vec<lessor_core::dhcp6::Scope6>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners6: Vec<Listener6>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ddns: Option<crate::ddns::DdnsConfig>,
 }
 
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -302,6 +304,10 @@ impl Config {
             for e in s6.validate() {
                 problems.push(format!("DHCPv6 作用域 {}（{}）: {e}", s6.name, s6.id));
             }
+        }
+
+        if let Some(ddns) = &self.ddns {
+            problems.extend(ddns.validate());
         }
 
         if !problems.is_empty() {

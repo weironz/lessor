@@ -333,6 +333,7 @@ struct Inner {
     server6: lessor_core::dhcp6::ServerConfig6,
     listeners6: Vec<crate::config::Listener6>,
     store6: lessor_core::dhcp6::MemoryStore6,
+    ddns_cfg: Option<crate::ddns::DdnsConfig>,
 }
 
 impl Inner {
@@ -343,6 +344,7 @@ impl Inner {
             discovery: self.discovery_settings.clone(),
             scopes6: self.server6.scopes.clone(),
             listeners6: self.listeners6.clone(),
+            ddns: self.ddns_cfg.clone(),
         }
     }
 }
@@ -425,6 +427,8 @@ pub struct Counters {
     pub acks: std::sync::atomic::AtomicU64,
     pub naks: std::sync::atomic::AtomicU64,
     pub drops: std::sync::atomic::AtomicU64,
+    pub ddns_updates: std::sync::atomic::AtomicU64,
+    pub ddns_errors: std::sync::atomic::AtomicU64,
     /// 最后一次收到报文的时刻（Unix 秒）。0 表示一个都没收到过。
     ///
     /// "监听中但一个请求都没有"是现场最常见的故障形态，而它和"网段上
@@ -517,6 +521,8 @@ pub struct AppState {
     /// `--boot-dir` 推出来的引导目标。界面上新建的作用域没有显式配引导
     /// 时沿用它，免得"命令行起了文件服务，界面上建的作用域却不下发"。
     default_boot: Option<Arc<lessor_core::BootConfig>>,
+    /// 异步非阻塞 DDNS 更新句柄（关闭或 `--observe` 时为 `None`）。
+    ddns: Option<crate::ddns::DdnsHandle>,
 }
 
 /// 作用域可改的部分。`None` 表示不动这一项。
@@ -710,6 +716,7 @@ impl AppState {
                 ),
                 listeners6: cfg.listeners6,
                 store6: lessor_core::dhcp6::MemoryStore6::new(),
+                ddns_cfg: cfg.ddns,
             })),
             events,
             started_at: now(),
@@ -732,7 +739,14 @@ impl AppState {
             capture: None,
             observe: false,
             default_boot: None,
+            ddns: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_ddns(mut self, ddns: Option<crate::ddns::DdnsHandle>) -> Self {
+        self.ddns = ddns;
+        self
     }
 
     /// `--boot-dir` 推出来的引导目标。运行时新建的作用域没显式配引导时，
@@ -844,6 +858,7 @@ impl AppState {
         current.discovery_settings = next.discovery;
         current.server6.scopes = next.scopes6;
         current.listeners6 = next.listeners6;
+        current.ddns_cfg = next.ddns;
     }
 
     /// 原子写入设备发现状态。发现失败不影响 DHCP；下次扫描会再写一次。
@@ -1037,6 +1052,20 @@ impl AppState {
             _ => None,
         };
         if let Some((scope_id, ip)) = ack_target {
+            if !self.observe
+                && let Some(ddns) = &self.ddns
+            {
+                let lease_host = self
+                    .inner
+                    .read()
+                    .await
+                    .store
+                    .get_by_ip(scope_id, ip)
+                    .and_then(|l| l.hostname);
+                if let Some(host) = lease_host {
+                    ddns.enqueue_upsert(scope_id, host, std::net::IpAddr::V4(ip));
+                }
+            }
             let mut probes = self.lease_probes.write().await;
             let prev = probes.get(&(scope_id, ip)).cloned();
             probes.insert(
@@ -1054,6 +1083,18 @@ impl AppState {
             if self.auto_probe {
                 self.schedule_scope_probe(scope_id, std::time::Duration::from_millis(800));
             }
+        }
+        if matches!(outcome, Outcome::Handled(_))
+            && req.opts().msg_type() == Some(dhcproto::v4::MessageType::Release)
+            && !req.ciaddr().is_unspecified()
+            && !self.observe
+            && let (Some(ddns), Some(scope_id)) = (&self.ddns, matched_scope_id)
+        {
+            let host = match req.opts().get(dhcproto::v4::OptionCode::Hostname) {
+                Some(dhcproto::v4::DhcpOption::Hostname(h)) if !h.is_empty() => Some(h.clone()),
+                _ => None,
+            };
+            ddns.enqueue_delete(scope_id, host, std::net::IpAddr::V4(req.ciaddr()));
         }
         if matches!(outcome, Outcome::Drop(DropReason::PoolExhausted))
             && let Some(scope_id) = matched_scope_id
@@ -1720,6 +1761,16 @@ impl AppState {
                 "lessor_drops_total",
                 "未应答的报文数",
                 Counters::get(&c.drops),
+            ),
+            (
+                "lessor_ddns_updates_total",
+                "成功完成的 DDNS 更新数",
+                Counters::get(&c.ddns_updates),
+            ),
+            (
+                "lessor_ddns_errors_total",
+                "DDNS 更新失败或队列丢弃数",
+                Counters::get(&c.ddns_errors),
             ),
         ];
         for (name, help, v) in counters {
@@ -2471,12 +2522,18 @@ impl AppState {
 
     /// 手工撤销一条租约。返回是否真的删掉了。
     pub async fn revoke(&self, scope: ScopeId, ip: Ipv4Addr) -> bool {
-        let removed = self.inner.write().await.store.remove(scope, ip).is_some();
-        if removed {
+        let removed = self.inner.write().await.store.remove(scope, ip);
+        if let Some(lease) = removed {
+            if !self.observe
+                && let Some(ddns) = &self.ddns
+            {
+                ddns.enqueue_delete(scope, lease.hostname, std::net::IpAddr::V4(ip));
+            }
             self.lease_probes.write().await.remove(&(scope, ip));
             self.emit(Event::LeasesChanged);
+            return true;
         }
-        removed
+        false
     }
 
     /// 批量清理租约：可按作用域过滤，也可只清理最近一次探测确认离线的租约。
@@ -2597,7 +2654,19 @@ impl AppState {
                 },
             )
         };
-        if matches!(outcome, lessor_core::dhcp6::Outcome6::Reply(_)) {
+        if let lessor_core::dhcp6::Outcome6::Reply(ref r) = outcome {
+            if !self.observe
+                && let Some(ddns) = &self.ddns
+            {
+                if r.acked
+                    && let (Some(ip), Some(host)) = (r.assigned_ip, r.hostname.clone())
+                {
+                    ddns.enqueue_upsert(r.scope_id, host, std::net::IpAddr::V6(ip));
+                }
+                for ip in &r.released {
+                    ddns.enqueue_delete(r.scope_id, r.hostname.clone(), std::net::IpAddr::V6(*ip));
+                }
+            }
             self.emit(Event::LeasesChanged);
         }
         outcome

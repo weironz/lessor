@@ -9,6 +9,7 @@ mod boot;
 mod capture;
 mod config;
 mod conflict;
+mod ddns;
 mod dhcp;
 mod dhcp6;
 mod discovery_refresh;
@@ -618,6 +619,10 @@ async fn main() -> Result<()> {
         .with_auto_probe(!no_probe && !observe);
     if observe {
         warn!("只看不答模式：会收包、会记录、界面上能看到本来会怎么答，但不会往网络上发任何东西");
+    } else if let Some(ddns_cfg) = cfg.ddns.clone().filter(|d| d.enabled) {
+        let handle = ddns::DdnsHandle::spawn(ddns_cfg, state.counters.clone());
+        state = state.with_ddns(Some(handle));
+        info!("DDNS 异步联动已启用");
     }
 
     if let Some(path) = &lease_db {
