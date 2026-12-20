@@ -208,6 +208,8 @@ cmd_sbom() {
     grep -q '"name": *"svelte"' "${out}" || { echo "错误：SBOM 里没有前端依赖" >&2; exit 1; }
     pkg_count="$(python -c "import json; print(len(json.load(open('release-dist/lessor-v${v}.spdx.json', encoding='utf-8')).get('packages', [])))" 2>/dev/null || grep -c '"SPDXID": *"SPDXRef-Package' "${out}")"
     echo "==> SBOM 校验通过，包数：${pkg_count}"
+    cleanup_sbom
+    trap - EXIT
 }
 
 cmd_docker() {
@@ -247,6 +249,8 @@ cmd_docker() {
             sleep 10
         done
     done
+    cleanup_docker
+    trap - EXIT
 }
 
 cmd_publish() {
