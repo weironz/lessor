@@ -314,7 +314,7 @@ docker pull registry.cn-shenzhen.aliyuncs.com/willspace/lessord:${v}
 
 ## 已知边界
 
-- 只支持 IPv4；macOS 上无法做收包隔离。
+- macOS 上无法做收包隔离（已支持 IPv4 与 DHCPv6）。
 - 安装程序没有 Windows 代码签名，Windows 会弹 SmartScreen —— 点"更多信息 → 仍要运行"。被 EDR 直接拦死时改用下面的命令行压缩包。
 EOF
 

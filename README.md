@@ -26,16 +26,15 @@
 
 ## 状态
 
-已发布到 v0.0.11，桌面端、常驻服务、中继与网络引导都在实际使用中。
-还没有生产环境长期运行记录，接口与配置格式在 1.0 之前仍可能变。
+已发布到 v0.1.0，桌面端、常驻服务、企业双活 HA、中继、DHCPv6 与网络引导均已就绪并覆盖 283 条 Rust 测试与 7 条 Playwright 前端冒烟测试（接口与配置格式在 1.0 之前仍可能微调）。
 
-- [x] `lessor-core` —— 地址池、租约状态机、报文决策
-- [x] `lessord` —— tokio UDP 循环 + axum HTTP/WebSocket
+- [x] `lessor-core` —— IPv4/DHCPv6 地址池、租约状态机、Option 82 端口绑定、高级/自定义 Option 与报文决策
+- [x] `lessord` —— tokio UDP 67/547 循环 + axum HTTP/WebSocket、SQLite/PostgreSQL HA、RBAC 审计、DDNS 与 Webhook
 - [x] `lessor-net` —— 网卡枚举与地址配置
-- [x] `discovery` —— 发现已配置静态 IP 的设备
-- [x] `lessorctl` —— 面向脚本与自动化的命令行客户端
-- [x] Web UI —— Svelte + Vite，打包进二进制
-- [x] 桌面端 —— Tauri 套同一份 UI
+- [x] `discovery` —— 发现已配置静态 IP 的设备与在线探测
+- [x] `lessorctl` —— 面向脚本与自动化的命令行客户端（租约/日志/审计/静态保留/v6/配置备份）
+- [x] Web UI —— Svelte + Vite，打包进二进制，附 Playwright 核心路径冒烟测试
+- [x] 桌面端 —— Tauri 套同一份 UI，支持签名自动更新
 - [x] 自带引导文件服务 —— `--boot-dir` 起只读 TFTP + HTTP，装机不再需要外部服务器
 
 路线图见 [ROADMAP.md](ROADMAP.md)，版本变更见 [CHANGELOG.md](CHANGELOG.md)，
@@ -334,8 +333,7 @@ ui/src-tauri/    桌面外壳。纯客户端，零特权 —— 加载的就是 
 
 ## 部署
 
-生产用 compose，编排和每一项的理由在
-[docker/compose.prod.yml](docker/compose.prod.yml) 里：
+生产单机用 [docker/compose.prod.yml](docker/compose.prod.yml)，双活高可用（双 `lessord` + PostgreSQL 16 TLS + 共享配置同步 + Prometheus/Grafana 15 面板大盘）见 [docker/compose.ha.yml](docker/compose.ha.yml) 与 [docs/ha-deployment.md](docs/ha-deployment.md)：
 
 ```bash
 cd docker && cp .env.example .env   # 改里面的 LESSOR_TOKEN

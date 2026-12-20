@@ -8,6 +8,25 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-20
+
+面向企业常驻 HA 与大规模裸金属编排的里程碑版本：共享 PostgreSQL 租约与配置同步、三级 RBAC 与审计、DHCPv6（含中继与 IA_PD）、DDNS 与 Event Webhook 联动、Option 82 端口绑定、自定义高级 DHCPv4 选项、Playwright 前端回归测试与企业 HA 部署模板。
+
+### Added
+
+- **多实例共享 PostgreSQL HA 与配置同步**：新增 `--lease-pg` / `LESSOR_LEASE_PG` 租约持久化后端，通过单条条件 `INSERT ... ON CONFLICT ... DO UPDATE ... WHERE ...` 事务仲裁跨实例抢租与同 MAC / Option 82 静态保留接管；内置纯 Rust `rustls` TLS（`sslmode=disable|prefer|require` 与 `--lease-pg-ca <PEM>`）；新增 `--pg-shared-config` / `LESSOR_PG_SHARED_CONFIG`，依托 `lessor_config` 表版本号与 `pg_notify` 在多实例间自动同步作用域、静态保留与设置（保留各节点本机 `listeners`/`listeners6`）。
+- **三级 RBAC 令牌与操作审计日志**：在向后兼容 `--token`（`admin`）的基础上新增 `--operator-token`（`operator`）与 `--readonly-token`（`viewer`，配置后同时保护只读 `/api/*` 与 `/api/events`）；全部管理写操作（含 401/403 拒绝）记入内存环形缓冲与可选 `--audit-log <JSONL路径>`，暴露 `GET /api/audit` 与前端「操作审计日志」面板。
+- **DHCPv6（RFC 8415 + RFC 5970）完整栈**：`lessor-core::dhcp6` 支持有状态 IA_NA（四步握手 + Rapid Commit + Renew/Rebind/Confirm/Release/Decline）、无状态 `InformationRequest`（DNS Option 23 + UEFI HTTPv6 Boot Option 59）、嵌套 `Relay-Forw`/`Relay-Repl`（透传 `Interface-Id` 回中继 547 端口）与 `IA_PD`/`IA_Prefix` 前缀委派；`leases6` 自动复用 SQLite / PostgreSQL 持久化后端，前端与 `/api/v6/*` 完整打通。
+- **Option 82 交换机端口绑定（RFC 3046）**：`ClientId` 与 `ReservationIdentifier` 扩展 `circuit-id` / `remote-id`（默认 `["client-id", "hw-address", "circuit-id", "remote-id"]`），支持 `circuit:<ascii|0xhex>` / `remote:<ascii|0xhex>` 静态保留、换机/换主板自动接管旧租约、RFC 3046 §2.2 原样回显 Option 82，并在事务日志与实时事件中展示 `circuitId`/`remoteId`。
+- **自定义与高级 DHCPv4 选项**：作用域新增 `ntpServers`（Option 42）、`domainSearch`（Option 119，RFC 3397 DNS 线缆编码）、`staticRoutes`（Option 121，RFC 3442 紧凑前缀编码）与 `customOptions`（`hex`/`string`/`ip`/`ips`/`u8`/`u16`/`u32`，严格校验并拒绝危险协议保留码），完整接入 API、配置校验与 Web UI 折叠编辑器。
+- **异步非阻塞 DDNS 与 Event Webhook 联动**：DDNS 支持 RFC 2136 UDP 动态更新（`A`/`AAAA`/`PTR`，含 HMAC-SHA256 TSIG 签名）与 HTTP Webhook；Event Webhook 推送 `lease.bound`、`pool.exhausted`、`ip.declined`（支持 HMAC-SHA256 `X-Lessor-Signature`）；两者均支持通过 `PATCH /api/settings` 运行时热更新（密钥脱敏展示）、在线连通性测试（`POST /api/ddns/test`、`POST /api/webhooks/test`）并暴露 Prometheus 指标。
+- **配置导入导出、CSV 批量保留与前端/CLI 便利功能**：新增 `GET /api/config/export`、`POST /api/config/import`、`GET /api/scopes/{id}/reservations.csv`、`POST /api/scopes/{id}/reservations/import`（支持 dry-run 预检与原子写入）；租约页新增一键「固定 IP」，作用域页新增折叠式引导参数编辑器；`lessorctl` 补齐 `logs`、`audit`、`reservations`、`v6` 与 `config` 子命令。
+- **企业 HA 部署模板与 Playwright 前端冒烟测试**：新增 [docker/compose.ha.yml](docker/compose.ha.yml)（双活 `lessord` + PostgreSQL 16 TLS + `gen-pg-certs.sh` + Prometheus + Grafana 15 面板监控大盘）及 [docs/ha-deployment.md](docs/ha-deployment.md)；`ui/` 新增 Playwright 冒烟回归测试套件（`bun run test:e2e`）；沉淀 M9 真机多机型验收手册 [docs/m9-bmc-verification.md](docs/m9-bmc-verification.md)。
+
+### Changed
+
+- **依赖安全升级与 MSRV**：升级 `rusqlite`（0.41）与加密相关传递依赖解决 `cargo-deny` 全部安全公告，移除未使用的 workspace `ipnet` 依赖，工作区 MSRV 提升至 Rust `1.89`。
+
 ## [0.0.14] - 2026-12-10
 
 智能租期管理与界面减负：默认 24 小时安全长租期 + PXE 动态短租期自适应 + 地址池紧张自动回收离线租约。

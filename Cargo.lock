@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "discovery"
-version = "0.0.14"
+version = "0.1.0"
 dependencies = [
  "lessor-core",
  "lessor-net",
@@ -961,7 +961,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lessor-core"
-version = "0.0.14"
+version = "0.1.0"
 dependencies = [
  "dhcproto",
  "serde",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "lessor-net"
-version = "0.0.14"
+version = "0.1.0"
 dependencies = [
  "lessor-core",
  "network-interface",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "lessorctl"
-version = "0.0.14"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "lessord"
-version = "0.0.14"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
